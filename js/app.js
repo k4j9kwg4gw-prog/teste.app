@@ -1,0 +1,558 @@
+import * as C from './core.js';
+import * as db from './db.js';
+import * as I from './importers.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const dlg = $('#sheet');
+const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '' };
+
+const byId = (list, id) => list.find((x) => x.id === id);
+const account = (id) => byId(S.accounts, id);
+const category = (id) => byId(S.categories, id);
+const cards = () => S.accounts.filter((a) => a.type === 'cartao');
+const investments = () => S.accounts.filter((a) => a.type === 'investimento');
+const monthName = (k, o = { month: 'long', year: 'numeric' }) => new Date(`${k}-15T12:00`).toLocaleDateString('pt-BR', o);
+const dayName = (d) => new Date(`${d}T12:00`).toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short' });
+const shortDate = (d) => d.split('-').reverse().join('/');
+const sortTx = (l) => l.sort((a, b) => b.date.localeCompare(a.date) || (b.at ?? 0) - (a.at ?? 0));
+
+/** Valor em destaque: símbolo e centavos menores, para o olho ir direto ao número. */
+const big = (v) => C.money(v).replace(/^(−?)R\$\s*([\d.]+)(,\d\d)$/, '$1<small>R$</small> $2<small>$3</small>');
+const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
+const GEAR = icon('<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>');
+const IMPORT = icon('<path d="M12 4v11M8 11l4 4 4-4M5 19h14"/>');
+
+const DEFAULTS = {
+  despesa: ['Mercado', 'Moradia', 'Transporte', 'Alimentação fora', 'Saúde', 'Educação', 'Lazer', 'Assinaturas', 'Compras', 'Impostos e taxas', 'Outros'],
+  receita: ['Salário', 'Rendimentos', 'Outras receitas'],
+};
+
+async function reload() {
+  Object.assign(S, await db.loadAll());
+  const name = (a, b) => a.name.localeCompare(b.name, 'pt-BR');
+  const order = ['conta', 'cartao', 'investimento'];
+  S.accounts.sort((a, b) => order.indexOf(a.type) - order.indexOf(b.type) || name(a, b));
+  S.categories.sort(name);
+  sortTx(S.tx);
+  render();
+}
+
+let toastTimer;
+function toast(msg) {
+  $('#toast').textContent = msg;
+  $('#toast').classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $('#toast').classList.remove('on'), 3500);
+}
+
+// ---------- telas ----------
+
+const TITLES = { resumo: 'Resumo', lancamentos: 'Lançamentos', orcamento: 'Orçamento', contas: 'Contas' };
+
+function render() {
+  const y = scrollY;
+  $('#top').innerHTML = `<div class="bar"><h1>${TITLES[S.tab]}</h1><button class="round" data-act="settings" aria-label="Ajustes">${GEAR}</button></div>
+    ${S.tab === 'contas' ? '' : `<div class="month"><button data-act="month" data-id="-1" aria-label="Mês anterior">‹</button><b>${monthName(S.month)}</b><button data-act="month" data-id="1" aria-label="Próximo mês">›</button></div>`}`;
+  $('#view').innerHTML = VIEWS[S.tab]();
+  for (const b of document.querySelectorAll('#tabs [data-id]')) b.toggleAttribute('aria-current', b.dataset.id === S.tab);
+  scrollTo(0, y);
+}
+
+function notices() {
+  let out = '';
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  if (ios && !navigator.standalone) {
+    out += '<div class="notice"><b>Instale antes de começar.</b> No Safari, toque em Compartilhar e em “Adicionar à Tela de Início”. Os dados do app instalado são separados dos do Safari.</div>';
+  }
+  const last = byId(S.meta, 'backup')?.value;
+  if (S.tx.length >= 10 && (!last || Date.now() - last > 30 * 864e5)) {
+    out += `<div class="notice">${last ? 'Seu último backup tem mais de 30 dias.' : 'Você ainda não fez backup.'} Os dados existem só neste aparelho. <br><button class="link" data-act="backup">Fazer backup agora</button></div>`;
+  }
+  return out;
+}
+
+const start = () => `<div class="card"><h2>Comece por uma conta</h2><p class="muted">Cadastre sua conta bancária e seus cartões. Depois lance manualmente ou importe o extrato e as faturas.</p><button class="primary" data-act="new-account">Criar conta ou cartão</button></div>`;
+
+const VIEWS = {
+  resumo() {
+    if (!S.accounts.length) return notices() + start();
+    const t = C.today();
+    const total = S.accounts.filter((a) => a.type === 'conta').reduce((s, a) => s + C.balance(a, S.tx, t), 0);
+    const m = C.monthSummary(S.tx, S.month, S.categories);
+    const cats = [...m.byCategory].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    const max = cats[0]?.[1] ?? 1;
+    return `${notices()}
+      <section class="card feature"><span class="muted">Saldo em contas hoje</span><div class="hero num ${total < 0 ? 'bad' : ''}">${big(total)}</div>
+        <div class="tiles">${[['Receitas', m.receitas], ['Despesas', m.despesas], ['Resultado', m.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div></section>
+      <section class="card"><h2>Despesas por categoria</h2>${cats.map(([id, v]) => `<button class="cat" data-act="cat-tx" data-id="${esc(id)}"><span><span>${esc(category(id)?.name ?? 'Sem categoria')}</span><span class="num">${C.money(v)} <span class="muted">${Math.round(v / m.despesas * 100)}%</span></span></span><span class="meter"><i style="width:${v / max * 100}%"></i></span></button>`).join('') || '<p class="muted">Nenhuma despesa neste mês.</p>'}</section>
+      ${history()}`;
+  },
+
+  lancamentos() {
+    if (!S.accounts.length) return start();
+    const q = C.normalize(S.search);
+    const list = S.tx.filter((t) => t.date.startsWith(S.month)
+      && (!S.account || t.accountId === S.account || t.toAccountId === S.account)
+      && (!q || C.normalize(`${t.desc} ${t.kind === 'transferencia' ? 'transferencia' : category(t.categoryId)?.name ?? 'sem categoria'}`).includes(q)));
+    const days = Map.groupBy ? Map.groupBy(list, (t) => t.date) : list.reduce((m, t) => m.set(t.date, [...(m.get(t.date) ?? []), t]), new Map());
+    return `<button class="action" data-act="import">${IMPORT}<span><b>Importar extrato ou fatura</b><small>OFX, CSV ou PDF</small></span></button>
+      <div class="two" style="margin-top:12px"><input class="search" type="search" data-in="search" placeholder="Buscar" aria-label="Buscar" value="${esc(S.search)}">
+      <select class="search" data-in="account" aria-label="Conta"><option value="">Todas as contas</option>${options(S.accounts, S.account)}</select></div>
+      ${[...days].map(([d, l]) => `<h3 class="day"><span>${dayName(d)}</span><span class="num">${C.money(l.reduce((s, t) => s + (t.kind === 'transferencia' ? 0 : C.signed(t)), 0))}</span></h3><div class="group">${l.map(txRow).join('')}</div>`).join('') || '<div class="card muted">Nenhum lançamento encontrado neste mês.</div>'}`;
+  },
+
+  orcamento() {
+    const m = C.monthSummary(S.tx, S.month, S.categories);
+    const list = S.categories.filter((c) => c.kind === 'despesa');
+    const planned = list.filter((c) => c.budget);
+    const limit = planned.reduce((s, c) => s + c.budget, 0);
+    const spent = planned.reduce((s, c) => s + (m.byCategory.get(c.id) ?? 0), 0);
+    const line = (c) => {
+      const v = m.byCategory.get(c.id) ?? 0, over = v > c.budget;
+      return `<button class="cat" data-act="edit-category" data-id="${esc(c.id)}"><span><span>${esc(c.name)}</span><span class="num">${C.money(v)} <span class="muted">de ${C.money(c.budget)}</span></span></span>
+        <span class="meter ${over ? 'over' : ''}"><i style="width:${Math.max(0, Math.min(100, v / c.budget * 100))}%"></i></span><span class="muted ${over ? 'bad' : ''}">${over ? `Passou ${C.money(v - c.budget)}` : `Restam ${C.money(c.budget - v)}`}</span></button>`;
+    };
+    const plain = (c) => `<button class="row" data-act="edit-category" data-id="${esc(c.id)}"><span>${esc(c.name)}</span><span class="muted">${c.kind === 'despesa' ? 'Definir limite' : 'Editar'}</span></button>`;
+    return `${planned.length ? `<section class="card"><span class="muted">${spent > limit ? 'Acima do orçamento' : 'Disponível no orçamento'}</span><div class="hero num ${spent > limit ? 'bad' : ''}">${big(Math.abs(limit - spent))}</div>${planned.map(line).join('')}</section>` : ''}
+      <section class="card"><h2>Despesas sem limite</h2>${list.filter((c) => !c.budget).map(plain).join('') || '<p class="muted">Todas têm limite.</p>'}</section>
+      <section class="card"><h2>Receitas</h2>${S.categories.filter((c) => c.kind === 'receita').map(plain).join('')}</section>
+      <button class="primary" data-act="new-category">Nova categoria</button>`;
+  },
+
+  contas() {
+    const t = C.today();
+    return S.accounts.map((a) => {
+      if (a.type !== 'cartao') return `<section class="card"><div class="bar"><h2>${esc(a.name)}</h2><button class="link" data-act="edit-account" data-id="${esc(a.id)}">Editar</button></div><span class="muted">${a.type === 'conta' ? 'Saldo hoje' : 'Investido, pelo valor aplicado'}</span><div class="hero num">${big(C.balance(a, S.tx, t))}</div></section>`;
+      const key = C.invoiceKey(t, a.closeDay, a.dueDay);
+      const total = -C.invoiceItems(S.tx, a, key).reduce((s, x) => s + C.signed(x), 0);
+      return `<section class="card"><div class="bar"><h2>${esc(a.name)}</h2><button class="link" data-act="edit-account" data-id="${esc(a.id)}">Editar</button></div>
+        <span class="muted">Fatura atual, vence em ${shortDate(C.invoiceDue(key, a.dueDay))}</span><div class="hero num">${big(total)}</div>
+        <p class="muted">Total em aberto, com parcelas futuras: <span class="num">${C.money(-C.balance(a, S.tx))}</span></p>
+        <button class="link" data-act="invoice" data-id="${esc(a.id)}" data-key="${key}">Ver faturas</button></section>`;
+    }).join('') + '<button class="primary" data-act="new-account">Nova conta ou cartão</button>';
+  },
+};
+
+function history() {
+  const keys = Array.from({ length: 6 }, (_, i) => C.addMonthKey(S.month, i - 5));
+  const data = keys.map((k) => ({ k, ...C.monthSummary(S.tx, k, S.categories) }));
+  const max = Math.max(1, ...data.flatMap((d) => [d.receitas, d.despesas]));
+  const h = (v) => (v > 0 ? Math.max(2, v / max * 128) : 0);
+  const short = (k) => monthName(k, { month: 'short' }).replace('.', '');
+  return `<section class="card"><h2>Últimos 6 meses</h2><div class="legend"><span><i class="s1"></i>Receitas</span><span><i class="s2"></i>Despesas</span></div>
+    <div class="chart">${data.map((d) => { const l = `${monthName(d.k)}: receitas ${C.money(d.receitas)}, despesas ${C.money(d.despesas)}`; return `<button data-act="go-month" data-id="${d.k}" aria-pressed="${d.k === S.month}" aria-label="${l}" title="${l}"><i class="s1" style="height:${h(d.receitas)}px"></i><i class="s2" style="height:${h(d.despesas)}px"></i></button>`; }).join('')}</div>
+    <div class="axis">${keys.map((k) => `<span>${short(k)}</span>`).join('')}</div>
+    <details><summary>Ver em tabela</summary><table><tr><th>Mês</th><th>Receitas</th><th>Despesas</th></tr>${data.map((d) => `<tr><td>${short(d.k)}</td><td class="num">${C.money(d.receitas)}</td><td class="num">${C.money(d.despesas)}</td></tr>`).join('')}</table></details></section>`;
+}
+
+function txRow(t) {
+  const transfer = t.kind === 'transferencia';
+  const where = transfer ? `${account(t.accountId)?.name} → ${account(t.toAccountId)?.name}` : `${category(t.categoryId)?.name ?? 'Sem categoria'} · ${account(t.accountId)?.name}`;
+  return `<button class="row" data-act="edit-tx" data-id="${esc(t.id)}"><i class="badge" aria-hidden="true">${transfer ? '⇄' : esc(category(t.categoryId)?.name[0] ?? '?')}</i><span>${esc(t.desc || 'Sem descrição')}${t.of && !/\d\s*(\/|de)\s*\d/.test(t.desc) ? ` <span class="muted">${t.n}/${t.of}</span>` : ''}<small>${esc(where)}</small></span><span class="num ${t.kind === 'receita' ? 'good' : ''}">${transfer ? '' : t.kind === 'receita' ? '+' : '−'}${C.money(t.amount)}</span></button>`;
+}
+
+const options = (list, sel) => list.map((x) => `<option value="${esc(x.id)}" ${x.id === sel ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+
+// ---------- janelas ----------
+
+let onClose = null;
+function sheet(title, body, submit, label = 'Salvar') {
+  onClose = null;
+  delete dlg.dataset.dirty;
+  dlg.innerHTML = `<form novalidate><div class="bar head"><h1>${esc(title)}</h1><button type="button" class="round" data-act="close" aria-label="Fechar">${icon('<path d="M7 7l10 10M17 7L7 17"/>')}</button></div><div class="body">${body}</div><div class="foot"><p class="bad" id="err" role="alert"></p>${submit ? `<button class="primary">${esc(label)}</button>` : ''}</div></form>`;
+  const form = $('form', dlg);
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const b = $('.primary:not([type])', form);
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    try { await submit(Object.fromEntries(new FormData(form)), form); }
+    catch (x) {
+      console.error(x);
+      const msg = x.message || 'Não foi possível concluir.', err = $('#err', dlg);
+      if (dlg.open && err) err.textContent = msg; else { dlg.close(); toast(msg); }
+    }
+    b.disabled = false;
+  };
+  if (!dlg.open) dlg.showModal();
+  dlg.scrollTop = 0;
+}
+dlg.addEventListener('close', () => { const f = onClose; onClose = null; f?.(); });
+// Tocar fora fecha, desde que nada tenha sido preenchido.
+dlg.addEventListener('click', (e) => { if (e.target === dlg && !dlg.dataset.dirty) dlg.close(); });
+// No iPhone o teclado cobre a parte de baixo da tela: sobe a janela para o botão continuar visível.
+const vv = window.visualViewport;
+vv?.addEventListener('resize', () => {
+  const kb = Math.max(0, innerHeight - vv.height);
+  dlg.style.setProperty('--kb', `${kb > 100 ? kb : 0}px`);
+});
+const done = async (msg) => { dlg.close(); await reload(); toast(msg); };
+const need = (ok, msg) => { if (!ok) throw new Error(msg); };
+
+const field = (label, input) => `<label class="f">${label}${input}</label>`;
+const moneyField = (label, name, v, big = '') => field(label, `<input name="${name}" class="${big}" inputmode="numeric" autocomplete="off" data-money value="${v ? C.money(Math.abs(v)) : ''}" placeholder="R$ 0,00">`);
+const readMoney = (s) => Number(String(s).replace(/\D/g, '') || 0);
+const seg = (name, opts, sel) => `<div class="seg">${opts.map(([v, l]) => `<label><input type="radio" name="${name}" value="${v}" ${v === sel ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
+
+function txSheet(t) {
+  if (!S.accounts.length) return accountSheet();
+  const isNew = !t;
+  const last = S.tx.reduce((a, b) => ((b.at ?? 0) > (a?.at ?? 0) ? b : a), null);
+  t ??= { kind: 'despesa', date: C.today(), accountId: last?.accountId ?? S.accounts[0].id, desc: '', amount: 0 };
+  sheet(isNew ? 'Novo lançamento' : 'Editar lançamento', `
+    ${seg('kind', [['despesa', 'Despesa'], ['receita', 'Receita'], ['transferencia', 'Transferência']], t.kind)}
+    ${moneyField('Valor', 'amount', t.amount, 'big')}
+    ${field('Descrição', `<input name="desc" maxlength="200" autocomplete="off" value="${esc(t.desc)}">`)}
+    <div class="two">${field('Data', `<input type="date" name="date" value="${t.date}">`)}${field('<span id="from">Conta</span>', `<select name="accountId">${options(S.accounts, t.accountId)}</select>`)}</div>
+    <div id="cat">${field('Categoria', '<select name="categoryId"></select>')}</div>
+    <div id="to">${field('Para', `<select name="toAccountId">${options(S.accounts, t.toAccountId ?? S.accounts.find((a) => a.id !== t.accountId)?.id)}</select>`)}</div>
+    ${isNew ? `<div class="two">${field('Repetição', '<select name="mode"><option value="unico">Uma vez</option><option value="parcelado">Dividir em parcelas</option><option value="mensal">Repetir todo mês</option></select>')}<div id="count">${field('Quantidade', '<input name="count" type="number" inputmode="numeric" min="2" max="120" value="2">')}</div></div>` : ''}
+    ${isNew ? '' : `<button type="button" class="danger" data-act="del-tx" data-id="${esc(t.id)}">Excluir</button>`}
+    ${t.groupId ? `<button type="button" class="danger" data-act="del-group" data-id="${esc(t.id)}">Excluir este e os próximos da série</button>` : ''}`,
+  async (f) => {
+    const transfer = f.kind === 'transferencia';
+    const amount = readMoney(f.amount), count = Number(f.count);
+    need(amount > 0, 'Informe o valor.');
+    need(C.validDate(f.date), 'Informe uma data válida.');
+    need(!transfer || f.accountId !== f.toAccountId, 'Escolha duas contas diferentes.');
+    const multi = isNew && f.mode !== 'unico';
+    need(!multi || (Number.isInteger(count) && count >= 2 && count <= 120), 'A quantidade deve ser de 2 a 120.');
+    need(!multi || f.mode !== 'parcelado' || amount >= count, 'Valor pequeno demais para essa quantidade de parcelas.');
+    const next = { ...t, kind: f.kind, amount, desc: f.desc.trim(), date: f.date, accountId: f.accountId, at: t.at ?? Date.now(),
+      categoryId: transfer ? '' : f.categoryId, toAccountId: transfer ? f.toAccountId : undefined };
+    // Mudou a data ou o cartão: a fatura volta a ser calculada.
+    if (next.date !== t.date || next.accountId !== t.accountId) delete next.invoice;
+    await db.put('tx', ...C.expandTx(next, isNew ? f.mode : 'unico', count));
+    S.month = f.date.slice(0, 7);
+    await done('Lançamento salvo');
+  });
+  const form = $('form', dlg);
+  const sync = () => {
+    const kind = form.kind.value;
+    $('#cat', form).hidden = kind === 'transferencia';
+    $('#to', form).hidden = kind !== 'transferencia';
+    $('#from', form).textContent = kind === 'transferencia' ? 'De' : 'Conta';
+    if (isNew) $('#count', form).hidden = form.mode.value === 'unico';
+    if (form.dataset.kind !== kind) {
+      form.dataset.kind = kind;
+      // Receita também aceita categoria de despesa: é o estorno, que abate o gasto.
+      form.categoryId.innerHTML = '<option value="">Sem categoria</option>' + (kind === 'receita'
+        ? `${options(S.categories.filter((c) => c.kind === 'receita'), t.categoryId)}<optgroup label="Estorno de">${options(S.categories.filter((c) => c.kind === 'despesa'), t.categoryId)}</optgroup>`
+        : options(S.categories.filter((c) => c.kind === 'despesa'), t.categoryId));
+    }
+  };
+  form.onchange = sync;
+  sync();
+  if (isNew) form.amount.focus();
+}
+
+function accountSheet(a) {
+  const isNew = !a;
+  a ??= { type: 'conta', name: '', initial: 0, closeDay: 1, dueDay: 10 };
+  const dayInput = (n, v) => `<input name="${n}" type="number" inputmode="numeric" min="1" max="31" value="${v ?? ''}">`;
+  sheet(isNew ? 'Nova conta' : 'Editar conta', `
+    ${isNew ? seg('type', [['conta', 'Conta'], ['cartao', 'Cartão'], ['investimento', 'Investimento']], a.type) : ''}
+    ${field('Nome', `<input name="name" maxlength="60" autocomplete="off" value="${esc(a.name)}">`)}
+    <div data-for="conta">${moneyField('Saldo inicial, antes do primeiro lançamento', 'balance', a.initial)}<label class="check"><input type="checkbox" name="neg" ${a.initial < 0 ? 'checked' : ''}>Saldo negativo</label></div>
+    <div data-for="cartao"><div class="two">${field('Dia do fechamento', dayInput('closeDay', a.closeDay))}${field('Dia do vencimento', dayInput('dueDay', a.dueDay))}</div>
+    ${moneyField('Dívida anterior ao primeiro lançamento', 'debt', a.initial)}</div>
+    ${isNew ? '' : `<button type="button" class="danger" data-act="del-account" data-id="${esc(a.id)}">Excluir</button>`}`,
+  async (f) => {
+    const type = f.type ?? a.type, card = type === 'cartao';
+    need(f.name.trim(), 'Informe o nome.');
+    const closeDay = Number(f.closeDay), dueDay = Number(f.dueDay);
+    const ok = (d) => Number.isInteger(d) && d >= 1 && d <= 31;
+    need(!card || (ok(closeDay) && ok(dueDay)), 'Os dias devem ser de 1 a 31.');
+    const v = readMoney(card ? f.debt : f.balance);
+    await db.put('accounts', { id: a.id ?? C.uid(), type, name: f.name.trim(), initial: (card || f.neg) && v ? -v : v, ...(card ? { closeDay, dueDay } : {}) });
+    await done('Conta salva');
+  });
+  const form = $('form', dlg);
+  const sync = () => dlg.querySelectorAll('[data-for]').forEach((e) => { e.hidden = (e.dataset.for === 'cartao') !== ((isNew ? form.type.value : a.type) === 'cartao'); });
+  form.onchange = sync;
+  sync();
+}
+
+function categorySheet(c) {
+  const isNew = !c;
+  c ??= { kind: 'despesa', name: '' };
+  sheet(isNew ? 'Nova categoria' : 'Editar categoria', `
+    ${isNew ? seg('kind', [['despesa', 'Despesa'], ['receita', 'Receita']], c.kind) : ''}
+    ${field('Nome', `<input name="name" maxlength="60" autocomplete="off" value="${esc(c.name)}">`)}
+    <div id="limit">${moneyField('Limite por mês (opcional)', 'budget', c.budget)}</div>
+    ${isNew ? '' : `<button type="button" class="danger" data-act="del-category" data-id="${esc(c.id)}">Excluir</button>`}`,
+  async (f) => {
+    need(f.name.trim(), 'Informe o nome.');
+    const kind = f.kind ?? c.kind;
+    await db.put('categories', { id: c.id ?? C.uid(), kind, name: f.name.trim(), budget: (kind === 'despesa' && readMoney(f.budget)) || null });
+    await done('Categoria salva');
+  });
+  const form = $('form', dlg);
+  const sync = () => { $('#limit', form).hidden = (isNew ? form.kind.value : c.kind) !== 'despesa'; };
+  form.onchange = sync;
+  sync();
+}
+
+function invoiceSheet(a, key) {
+  const items = C.invoiceItems(S.tx, a, key);
+  const total = -items.reduce((s, x) => s + C.signed(x), 0);
+  const nav = (n, l, s) => `<button type="button" data-act="invoice" data-id="${esc(a.id)}" data-key="${C.addMonthKey(key, n)}" aria-label="${l}">${s}</button>`;
+  sheet(a.name, `<div class="month">${nav(-1, 'Fatura anterior', '‹')}<b>Vence em ${shortDate(C.invoiceDue(key, a.dueDay))}</b>${nav(1, 'Próxima fatura', '›')}</div>
+    <div class="hero num">${big(total)}</div><p class="muted">Para registrar o pagamento, lance uma transferência da conta para o cartão.</p>${items.map(txRow).join('') || '<p class="muted">Nenhuma compra nesta fatura.</p>'}`);
+}
+
+// ---------- importação ----------
+
+let imp = null;
+
+function importSheet() {
+  if (!S.accounts.length) return accountSheet();
+  sheet('Importar arquivo', `
+    ${field('Conta ou cartão do arquivo', `<select name="accountId">${options(S.accounts, S.account)}</select>`)}
+    ${field('Arquivo', '<input type="file" name="file" class="file">')}
+    <p class="muted">Extrato em OFX ou CSV e fatura em PDF. O arquivo é lido no próprio aparelho e não é enviado a lugar nenhum. Você confere tudo antes de salvar.</p>`,
+  async (f) => {
+    const file = f.file, acc = account(f.accountId);
+    need(file?.size, 'Escolha o arquivo.');
+    need(file.size < 30e6, 'Arquivo grande demais (máximo de 30 MB).');
+    const buffer = await file.arrayBuffer();
+    const head = I.decodeText(buffer.slice(0, 1024));
+    imp = { acc, flip: false, lines: null, due: null, total: null };
+    if (head.includes('%PDF-')) {
+      const lines = await I.readPDF(buffer, askPassword);
+      if (!lines) return;
+      need(lines.length, 'Este PDF não tem texto (parece ser uma imagem digitalizada).');
+      Object.assign(imp, { lines, ...I.readInvoiceHeader(lines) });
+    } else {
+      const text = I.decodeText(buffer);
+      const r = /<STMTTRN>|<OFX>/i.test(text) ? I.parseOFX(text) : I.parseCSV(text);
+      need(r.rows.length, 'Nenhum lançamento encontrado no arquivo.');
+      Object.assign(imp, r);
+      // Fatura de cartão em CSV costuma trazer compras com valor positivo.
+      imp.flip = acc.type === 'cartao' && r.rows.filter((x) => x.amount > 0).length > r.rows.length / 2;
+    }
+    prepare();
+    review();
+  }, 'Continuar');
+}
+
+function askPassword(wrong) {
+  return new Promise((resolve) => {
+    sheet('PDF com senha', `${wrong ? '<p class="bad">Senha incorreta.</p>' : ''}${field('Senha do arquivo', '<input type="password" name="pw" autocomplete="off">')}<p class="muted">Geralmente são os primeiros dígitos do CPF. A senha não é guardada.</p>`,
+      async (f) => { need(f.pw, 'Informe a senha.'); onClose = null; resolve(f.pw); $('.body', dlg).innerHTML = '<p>Lendo o arquivo…</p>'; }, 'Abrir');
+    onClose = () => resolve(null);
+  });
+}
+
+/** Monta as linhas da conferência com sugestões de categoria e marcação de repetidos. */
+function prepare() {
+  const { acc } = imp;
+  if (imp.lines) {
+    const r = imp.due ? I.parseInvoiceLines(imp.lines, { due: imp.due, card: acc.type === 'cartao' ? acc : null }) : { rows: [], skipped: 0 };
+    if (acc.type !== 'cartao') r.rows.forEach((x) => { delete x.invoice; });
+    Object.assign(imp, r);
+  }
+  const known = new Map();
+  for (const t of S.tx) {
+    const k = C.learnKey(t.desc);
+    if (k && !known.has(k) && (t.categoryId || t.kind === 'transferencia')) known.set(k, t);
+  }
+  const isCard = acc.type === 'cartao';
+  const rows = imp.rows.map((r) => ({ ...r, amount: imp.flip ? -r.amount : r.amount }));
+  imp.items = I.markDuplicates(rows, S.tx, acc.id).map((r) => {
+    const n = C.normalize(r.desc);
+    const payment = isCard ? r.amount > 0 && I.PAYMENT.test(n)
+      : r.amount < 0 && (/fatura (de |do )?cartao/.test(n) || (I.PAYMENT.test(n) && /fatura|cartao/.test(n)));
+    const invest = !isCard && !payment && I.INVEST.test(n);
+    const prev = known.get(C.learnKey(r.desc));
+    const other = prev?.kind === 'transferencia' && (prev.accountId === acc.id ? prev.toAccountId : prev.accountId);
+    let cat = other ? (other === acc.id ? '' : `T:${other}`) : prev?.categoryId ?? '';
+    if (payment && !isCard && !cat && cards().length === 1) cat = `T:${cards()[0].id}`;
+    if (invest && !cat && investments().length === 1) cat = `T:${investments()[0].id}`;
+    return { ...r, cat, payment, invest, on: !r.imported && !r.similar && !(payment && isCard) };
+  });
+}
+
+function review() {
+  const { acc, items } = imp;
+  const isCard = acc.type === 'cartao';
+  const sum = -items.filter((r) => !(r.payment && isCard)).reduce((s, r) => s + r.amount, 0);
+  const pick = (r) => {
+    const opts = (l) => l.map((c) => `<option value="${esc(c.id)}" ${c.id === r.cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('');
+    const kind = (k) => S.categories.filter((c) => c.kind === k);
+    return `<option value="">Sem categoria</option>${r.amount > 0 ? `${opts(kind('receita'))}<optgroup label="Estorno de">${opts(kind('despesa'))}</optgroup>` : opts(kind('despesa'))}
+      <optgroup label="Transferência ${r.amount > 0 ? 'de' : 'para'}">${S.accounts.filter((a) => a.id !== acc.id).map((a) => `<option value="T:${esc(a.id)}" ${r.cat === `T:${a.id}` ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</optgroup>`;
+  };
+  const why = (r) => (r.imported ? 'Já importado' : r.similar ? 'Parecido com um lançamento existente' : r.payment && isCard ? 'Pagamento da fatura: entra pelo extrato da conta'
+    : r.payment && !cards().length ? 'Cadastre o cartão antes, para não contar como despesa'
+      : r.invest && !investments().length ? 'Cadastre uma conta de investimento antes, para não contar como receita ou despesa' : '');
+  let check = '';
+  if (imp.lines && isCard && imp.due) {
+    check = imp.total == null ? '<div class="notice">Não encontrei o total impresso na fatura. Confira a soma com o PDF.</div>'
+      : imp.total === sum ? `<p class="good"><b>✓ A soma confere com o total da fatura.</b></p>`
+        : `<div class="notice"><b>A soma não confere.</b> Fatura: ${C.money(imp.total)}. Lido: ${C.money(sum)}. Diferença: ${C.money(imp.total - sum)}. Pode faltar compra ou haver saldo anterior, juros ou valores que não são compras.</div>`;
+  }
+  sheet('Conferir importação', `
+    <p>${esc(acc.name)}: ${items.length} ${items.length === 1 ? 'item encontrado' : 'itens encontrados'}${imp.skipped ? `, ${imp.skipped} ${imp.skipped === 1 ? 'linha ignorada' : 'linhas ignoradas'}` : ''}. ${isCard ? 'Total de compras' : 'Saídas menos entradas'}: <b class="num">${C.money(sum)}</b></p>
+    ${imp.lines ? field(isCard ? 'Vencimento da fatura' : 'Data final do extrato', `<input type="date" data-in="due" value="${imp.due ?? ''}">`) : ''}
+    ${imp.lines && !imp.due ? '<p class="bad">Informe a data acima para ler os lançamentos.</p>' : check}
+    ${imp.lines && imp.due && !items.length ? '<p class="bad">Não reconheci o formato deste PDF. Nenhum lançamento será gravado.</p>' : ''}
+    ${items.length ? '<p class="muted">Ao escolher uma categoria, os itens iguais ainda sem categoria recebem a mesma.</p>' : ''}<label class="check"><input type="checkbox" data-in="flip" ${imp.flip ? 'checked' : ''}>Inverter entradas e saídas</label>
+    ${items.map((r, i) => `<div class="imp ${r.on ? '' : 'off'}"><label><input type="checkbox" data-in="on" data-i="${i}" ${r.on ? 'checked' : ''}><span>${esc(r.desc)}<small>${shortDate(r.date)}${why(r) ? ` · ${why(r)}` : ''}</small></span><span class="num ${r.amount > 0 ? 'good' : ''}">${r.amount > 0 ? '+' : '−'}${C.money(Math.abs(r.amount))}</span></label><select data-in="cat" data-i="${i}" aria-label="Categoria">${pick(r)}</select></div>`).join('')}`,
+  async () => {
+    const list = items.filter((r) => r.on);
+    need(list.length, 'Nenhum item selecionado.');
+    const at = Date.now();
+    await db.put('tx', ...list.map((r) => {
+      const base = { id: C.uid(), date: r.date, desc: r.desc.slice(0, 200), amount: Math.abs(r.amount), importKey: r.importKey, at,
+        ...(r.of ? { n: r.n, of: r.of } : {}) };
+      if (r.cat.startsWith('T:')) {
+        const other = r.cat.slice(2);
+        return { ...base, kind: 'transferencia', categoryId: '', accountId: r.amount < 0 ? acc.id : other, toAccountId: r.amount < 0 ? other : acc.id };
+      }
+      return { ...base, kind: r.amount < 0 ? 'despesa' : 'receita', accountId: acc.id, categoryId: r.cat, ...(r.invoice ? { invoice: r.invoice } : {}) };
+    }));
+    S.month = list.map((r) => r.date).sort().at(-1).slice(0, 7);
+    S.tab = 'lancamentos';
+    await done(`${list.length} ${list.length === 1 ? 'lançamento importado' : 'lançamentos importados'}`);
+  }, 'Importar selecionados');
+}
+
+// ---------- backup ----------
+
+async function backup() {
+  const data = { app: 'controle-financeiro', version: 1, exportedAt: new Date().toISOString(), accounts: S.accounts, categories: S.categories, tx: S.tx };
+  const file = new File([JSON.stringify(data)], `backup-financeiro-${C.today()}.json`, { type: 'application/json' });
+  if (navigator.maxTouchPoints > 0 && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); }
+    catch (e) { if (e.name === 'AbortError') return; throw e; }
+  } else {
+    const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+  await db.put('meta', { id: 'backup', value: Date.now() });
+  await reload();
+  toast('Backup gerado');
+}
+
+function settings() {
+  const last = byId(S.meta, 'backup')?.value;
+  sheet('Ajustes', `
+    <h2 style="margin-top:12px">Backup</h2><p class="muted">Os dados ficam só neste aparelho. Remover o app da Tela de Início apaga tudo. Último backup: ${last ? new Date(last).toLocaleDateString('pt-BR') : 'nunca'}.</p>
+    <button type="button" class="primary" data-act="backup">Fazer backup</button>
+    ${field('Restaurar um backup', '<input type="file" name="file" class="file">')}
+    <p class="muted">Restaurar substitui todos os dados atuais. O arquivo de backup não é criptografado: guarde em local seguro.</p>`,
+  async (f) => {
+    need(f.file?.size, 'Escolha o arquivo de backup.');
+    let json;
+    try { json = JSON.parse(await f.file.text()); } catch { throw new Error('Este arquivo não é um backup do app.'); }
+    const data = C.validateBackup(json);
+    if (!confirm(`Substituir os ${S.tx.length} lançamentos atuais pelos ${data.tx.length} do backup? Não dá para desfazer.`)) return;
+    await db.replaceAll(data);
+    await done('Backup restaurado');
+  }, 'Restaurar');
+}
+
+// ---------- eventos ----------
+
+const ACTIONS = {
+  close: () => dlg.close(),
+  tab: (id) => { S.tab = id; S.search = ''; S.account = ''; render(); scrollTo(0, 0); },
+  month: (n) => { S.month = C.addMonthKey(S.month, Number(n)); render(); },
+  'go-month': (k) => { S.month = k; render(); },
+  'cat-tx': (id) => { S.tab = 'lancamentos'; S.search = category(id)?.name ?? 'Sem categoria'; render(); scrollTo(0, 0); },
+  'new-tx': () => txSheet(),
+  'edit-tx': (id) => txSheet(byId(S.tx, id)),
+  'new-account': () => accountSheet(),
+  'edit-account': (id) => accountSheet(account(id)),
+  'new-category': () => categorySheet(),
+  'edit-category': (id) => categorySheet(category(id)),
+  invoice: (id, el) => invoiceSheet(account(id), el.dataset.key),
+  import: importSheet,
+  settings,
+  backup,
+  'del-tx': async (id) => { if (confirm('Excluir este lançamento?')) { await db.remove('tx', id); await done('Lançamento excluído'); } },
+  'del-group': async (id) => {
+    const t = byId(S.tx, id);
+    const list = S.tx.filter((x) => x.groupId === t.groupId && x.date >= t.date);
+    if (confirm(`Excluir ${list.length} lançamentos da série?`)) { await db.remove('tx', ...list.map((x) => x.id)); await done('Lançamentos excluídos'); }
+  },
+  'del-account': async (id) => {
+    need(!S.tx.some((t) => t.accountId === id || t.toAccountId === id), 'Esta conta tem lançamentos. Exclua-os antes.');
+    if (confirm('Excluir esta conta?')) { await db.remove('accounts', id); await done('Conta excluída'); }
+  },
+  'del-category': async (id) => {
+    const used = S.tx.filter((t) => t.categoryId === id);
+    if (!confirm(`Excluir esta categoria?${used.length ? ` ${used.length} lançamentos ficarão sem categoria.` : ''}`)) return;
+    if (used.length) await db.put('tx', ...used.map((t) => ({ ...t, categoryId: '' })));
+    await db.remove('categories', id);
+    await done('Categoria excluída');
+  },
+};
+
+document.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-act]');
+  if (!el) return;
+  try { await ACTIONS[el.dataset.act](el.dataset.id, el); }
+  catch (x) {
+    console.error(x);
+    const err = dlg.open && $('#err', dlg);
+    if (err) err.textContent = x.message; else toast(x.message || 'Não foi possível concluir.');
+  }
+});
+
+document.addEventListener('input', (e) => {
+  const el = e.target;
+  if (dlg.contains(el)) dlg.dataset.dirty = '1';
+  if ('money' in el.dataset) {
+    const v = Number(el.value.replace(/\D/g, '').slice(0, 13));
+    el.value = v ? C.money(v) : '';
+  } else if (el.dataset.in === 'search') {
+    S.search = el.value;
+    render();
+    const n = $('[data-in=search]');
+    n.focus();
+    n.setSelectionRange(n.value.length, n.value.length);
+  }
+});
+
+document.addEventListener('change', (e) => {
+  const el = e.target, row = imp?.items?.[el.dataset.i];
+  switch (el.dataset.in) {
+    case 'account': S.account = el.value; render(); break;
+    case 'on': row.on = el.checked; el.closest('.imp').classList.toggle('off', !row.on); break;
+    case 'cat': {
+      row.cat = el.value;
+      const key = C.learnKey(row.desc);
+      if (!key) break;
+      imp.items.forEach((r, i) => {
+        if (r.cat || Math.sign(r.amount) !== Math.sign(row.amount) || C.learnKey(r.desc) !== key) return;
+        r.cat = row.cat;
+        $(`select[data-i="${i}"]`, dlg).value = r.cat;
+      });
+      break;
+    }
+    case 'flip': imp.flip = el.checked; prepare(); review(); break;
+    case 'due': if (C.validDate(el.value)) { imp.due = el.value; prepare(); review(); } break;
+  }
+});
+
+// ---------- início ----------
+
+(async () => {
+  try {
+    const { categories, meta } = await db.loadAll();
+    if (!categories.length && !byId(meta, 'seed')) {
+      await db.put('categories', ...Object.entries(DEFAULTS).flatMap(([kind, l]) => l.map((name) => ({ id: C.uid(), kind, name, budget: null }))));
+      await db.put('meta', { id: 'seed', value: 1 });
+    }
+    await reload();
+    navigator.storage?.persist?.();
+  } catch (e) {
+    console.error(e);
+    $('#view').innerHTML = '<div class="card"><h2>Não foi possível abrir os dados</h2><p>Feche e abra o app. Se estiver em navegação privada, use uma aba normal.</p></div>';
+  }
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+})();
