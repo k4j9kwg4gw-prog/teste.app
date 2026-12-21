@@ -128,7 +128,7 @@ function readDate(m, at = 1) {
   return { d, mo, y: y ? Number(y.length === 2 ? `20${y}` : y) : null };
 }
 
-/** Vencimento e total impressos na fatura; null quando não encontrados. */
+/** Vencimento, total e pagamento antecipado impressos na fatura; vencimento e total são null quando não encontrados. */
 export function readInvoiceHeader(lines) {
   const near = (label, value) => {
     for (let i = 0; i < lines.length; i++) {
@@ -153,42 +153,66 @@ export function readInvoiceHeader(lines) {
     const m = new RegExp(VALUE, 'i').exec(s);
     return m ? Math.abs(parseAmount(m[1])) : null;
   });
-  return { due, total };
+  // Pago antes do fechamento: já vem descontado do total impresso.
+  const paid = lines.find((l) => /pagamentos? antecipado/.test(normalize(l)) && new RegExp(VALUE).test(l));
+  const advance = paid ? Math.abs(parseAmount(new RegExp(VALUE).exec(paid)[1])) : 0;
+  return { due, total, advance };
 }
 
 // Trechos da fatura que listam valores que não pertencem a ela.
 const FUTURE = /(proximas? faturas?|faturas? futuras?|parcelas futuras|lancamentos futuros|simulacao|opcoes de (parcelamento|pagamento))/;
 const RESUME = /^(lancamentos|transacoes|compras|despesas|movimentacoes|detalhamento)\b/;
-const IGNORE = /\b(saldo|subtotal|total|limite|vencimento|fechamento|encargos? maxim|pagamento minimo|melhor dia)\b/;
+const IGNORE = /^(saldo|subtotal|total|limite|vencimento|fechamento|encargos? maxim|pagamento minimo|melhor dia)\b/;
 export const INVEST = /\b(cdb|rdb|lci|lca|poupanca|tesouro|fundos?|investimento|cofrinho|caixinha)\b/;
+const CREDIT = /\b(estorno|inclusao de pagamento|pagamento (recebido|efetuado)|credito de)\b/;
 export const PAYMENT = /\b(pagamento|pagto|pgto|pag)\b/;
 
 /**
- * Extrai compras das linhas da fatura: data + descrição + valor. Uma linha visual pode conter duas
- * compras (fatura em duas colunas), por isso a busca é por trecho e não por linha.
+ * Separa uma linha visual em trechos { m: data, desc, value }. Pode haver duas compras por linha (duas
+ * colunas) e mais de um valor por compra (dólar, cotação, reais): vale o último antes da data seguinte.
+ * Data sem valor até a próxima faz parte do mesmo trecho (ex.: parcela "10/12").
+ */
+function splitPurchases(line) {
+  const dates = [...line.matchAll(new RegExp(DATE, 'gi'))];
+  const out = [];
+  let cur = null;
+  dates.forEach((m, k) => {
+    cur ??= m;
+    const text = line.slice(cur.index + cur[0].length, dates[k + 1]?.index);
+    const v = [...text.matchAll(new RegExp(`(?<=\\s)${VALUE}(?=\\s|$)`, 'gi'))].at(-1);
+    if (!v) return;
+    out.push({ m: cur, desc: text.slice(0, v.index), value: v[1] });
+    cur = null;
+  });
+  return out;
+}
+
+/**
+ * Extrai compras das linhas da fatura: data + descrição + valor.
  * card: { closeDay, dueDay }; due: AAAA-MM-DD do vencimento.
  */
 export function parseInvoiceLines(lines, { due, card }) {
-  const re = new RegExp(`${DATE}\\s+(.+?)\\s+${VALUE}(?=\\s|$)`, 'gi');
   const key = due.slice(0, 7);
   const closing = card ? invoiceClosing(key, card.closeDay, card.dueDay) : due;
   const rows = [];
   let future = false, skipped = 0;
   for (const line of lines) {
     const n = normalize(line);
-    const found = [...line.matchAll(re)];
+    const found = splitPurchases(line);
     if (!found.length) {
       if (FUTURE.test(n)) future = true;
       else if (RESUME.test(n)) future = false;
       continue;
     }
     if (future) { skipped += found.length; continue; }
-    for (const m of found) {
+    for (const { m, desc: text, value } of found) {
       const { d, mo, y } = readDate(m);
       // Repetição da data (data da compra + data do lançamento) não faz parte da descrição.
-      const desc = m[6].replace(new RegExp(`^${DATE}\\s+`, 'i'), '').replace(/\s+/g, ' ').trim();
-      const raw = parseAmount(m[7]);
-      const credit = raw < 0 && !/D$/i.test(m[7]) || /C$/i.test(m[7]) || /^\+/.test(m[7]);
+      const desc = text.trim().replace(new RegExp(`^${DATE}\\s+`, 'i'), '')
+        .replace(/\s+[A-Z]{3}\s+[\d.]+,\d{2}\s*\|.*$/, '').replace(/\s+/g, ' ').trim();
+      const raw = parseAmount(value);
+// Há banco que lista pagamento e estorno sem sinal.
+      const credit = (raw < 0 && !/D$/i.test(value)) || /C$/i.test(value) || /^\+/.test(value) || CREDIT.test(normalize(desc));
       const year = y ?? Number(due.slice(0, 4));
       let date = mo >= 1 && mo <= 12 ? isoDate(year, mo, d) : '';
       if (!y && date > due) date = isoDate(year - 1, mo, d);

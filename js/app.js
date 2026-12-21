@@ -318,7 +318,7 @@ function importSheet() {
     need(file.size < 30e6, 'Arquivo grande demais (máximo de 30 MB).');
     const buffer = await file.arrayBuffer();
     const head = I.decodeText(buffer.slice(0, 1024));
-    imp = { acc, flip: false, lines: null, due: null, total: null };
+    imp = { acc, flip: false, lines: null, due: null, total: null, advance: 0 };
     if (head.includes('%PDF-')) {
       const lines = await I.readPDF(buffer, askPassword);
       if (!lines) return;
@@ -390,8 +390,8 @@ function review() {
   let check = '';
   if (imp.lines && isCard && imp.due) {
     check = imp.total == null ? '<div class="notice">Não encontrei o total impresso na fatura. Confira a soma com o PDF.</div>'
-      : imp.total === sum ? `<p class="good"><b>✓ A soma confere com o total da fatura.</b></p>`
-        : `<div class="notice"><b>A soma não confere.</b> Fatura: ${C.money(imp.total)}. Lido: ${C.money(sum)}. Diferença: ${C.money(imp.total - sum)}. Pode faltar compra ou haver saldo anterior, juros ou valores que não são compras.</div>`;
+      : imp.total + imp.advance === sum ? `<p class="good"><b>✓ A soma confere com o total da fatura.</b>${imp.advance ? `<br><span class="muted">${C.money(sum)} em compras − ${C.money(imp.advance)} pagos antes do fechamento = ${C.money(imp.total)}</span>` : ''}</p>`
+        : `<div class="notice"><b>A soma não confere.</b> Fatura: ${C.money(imp.total + imp.advance)}. Lido: ${C.money(sum)}. Diferença: ${C.money(imp.total + imp.advance - sum)}. Pode faltar compra ou haver saldo anterior, juros ou valores que não são compras.</div>`;
   }
   sheet('Conferir importação', `
     <p>${esc(acc.name)}: ${items.length} ${items.length === 1 ? 'item encontrado' : 'itens encontrados'}${imp.skipped ? `, ${imp.skipped} ${imp.skipped === 1 ? 'linha ignorada' : 'linhas ignoradas'}` : ''}. ${isCard ? 'Total de compras' : 'Saídas menos entradas'}: <b class="num">${C.money(sum)}</b></p>
