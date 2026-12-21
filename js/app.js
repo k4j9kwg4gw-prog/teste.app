@@ -1,11 +1,12 @@
 import * as C from './core.js';
 import * as db from './db.js';
 import * as I from './importers.js';
+import { chart } from './charts.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const dlg = $('#sheet');
-const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '' };
+const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0 };
 
 const byId = (list, id) => list.find((x) => x.id === id);
 const account = (id) => byId(S.accounts, id);
@@ -53,7 +54,7 @@ const TITLES = { resumo: 'Resumo', lancamentos: 'Lançamentos', orcamento: 'Orç
 function render() {
   const y = scrollY;
   $('#top').innerHTML = `<div class="bar"><h1>${TITLES[S.tab]}</h1><button class="round" data-act="settings" aria-label="Ajustes">${GEAR}</button></div>
-    ${S.tab === 'contas' ? '' : `<div class="month"><button data-act="month" data-id="-1" aria-label="Mês anterior">‹</button><b>${monthName(S.month)}</b><button data-act="month" data-id="1" aria-label="Próximo mês">›</button></div>`}`;
+    ${S.tab === 'contas' || (S.tab === 'resumo' && S.dash === 'cartoes') ? '' : `<div class="month"><button data-act="month" data-id="-1" aria-label="Mês anterior">‹</button><b>${monthName(S.month)}</b><button data-act="month" data-id="1" aria-label="Próximo mês">›</button></div>`}`;
   $('#view').innerHTML = VIEWS[S.tab]();
   for (const b of document.querySelectorAll('#tabs [data-id]')) b.toggleAttribute('aria-current', b.dataset.id === S.tab);
   scrollTo(0, y);
@@ -77,16 +78,8 @@ const start = () => `<div class="card"><h2>Comece por uma conta</h2><p class="mu
 const VIEWS = {
   resumo() {
     if (!S.accounts.length) return notices() + start();
-    const t = C.today();
-    const total = S.accounts.filter((a) => a.type === 'conta').reduce((s, a) => s + C.balance(a, S.tx, t), 0);
-    const m = C.monthSummary(S.tx, S.month, S.categories);
-    const cats = [...m.byCategory].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
-    const max = cats[0]?.[1] ?? 1;
-    return `${notices()}
-      <section class="card feature"><span class="muted">Saldo em contas hoje</span><div class="hero num ${total < 0 ? 'bad' : ''}">${big(total)}</div>
-        <div class="tiles">${[['Receitas', m.receitas], ['Despesas', m.despesas], ['Resultado', m.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div></section>
-      <section class="card"><h2>Despesas por categoria</h2>${cats.map(([id, v]) => `<button class="cat" data-act="cat-tx" data-id="${esc(id)}"><span><span>${esc(category(id)?.name ?? 'Sem categoria')}</span><span class="num">${C.money(v)} <span class="muted">${Math.round(v / m.despesas * 100)}%</span></span></span><span class="meter"><i style="width:${v / max * 100}%"></i></span></button>`).join('') || '<p class="muted">Nenhuma despesa neste mês.</p>'}</section>
-      ${history()}`;
+    const tabs = [['mes', 'Mês'], ['tendencias', 'Tendências'], ['cartoes', 'Cartões']];
+    return `${notices()}<div class="seg dash" role="group" aria-label="Visão">${tabs.map(([id, l]) => `<button data-act="dash" data-id="${id}" aria-pressed="${id === S.dash}">${l}</button>`).join('')}</div>${DASH[S.dash]()}`;
   },
 
   lancamentos() {
@@ -134,16 +127,145 @@ const VIEWS = {
   },
 };
 
-function history() {
-  const keys = Array.from({ length: 6 }, (_, i) => C.addMonthKey(S.month, i - 5));
-  const data = keys.map((k) => ({ k, ...C.monthSummary(S.tx, k, S.categories) }));
-  const max = Math.max(1, ...data.flatMap((d) => [d.receitas, d.despesas]));
-  const h = (v) => (v > 0 ? Math.max(2, v / max * 128) : 0);
-  const short = (k) => monthName(k, { month: 'short' }).replace('.', '');
-  return `<section class="card"><h2>Últimos 6 meses</h2><div class="legend"><span><i class="s1"></i>Receitas</span><span><i class="s2"></i>Despesas</span></div>
-    <div class="chart">${data.map((d) => { const l = `${monthName(d.k)}: receitas ${C.money(d.receitas)}, despesas ${C.money(d.despesas)}`; return `<button data-act="go-month" data-id="${d.k}" aria-pressed="${d.k === S.month}" aria-label="${l}" title="${l}"><i class="s1" style="height:${h(d.receitas)}px"></i><i class="s2" style="height:${h(d.despesas)}px"></i></button>`; }).join('')}</div>
-    <div class="axis">${keys.map((k) => `<span>${short(k)}</span>`).join('')}</div>
-    <details><summary>Ver em tabela</summary><table><tr><th>Mês</th><th>Receitas</th><th>Despesas</th></tr>${data.map((d) => `<tr><td>${short(d.k)}</td><td class="num">${C.money(d.receitas)}</td><td class="num">${C.money(d.despesas)}</td></tr>`).join('')}</table></details></section>`;
+// ---------- painel ----------
+
+const chartWidth = (inset = 72) => Math.min(document.documentElement.clientWidth, 640) - inset;
+const shortMonth = (k) => monthName(k, { month: 'short' }).replace('.', '');
+const lastMonths = (n) => Array.from({ length: n }, (_, i) => C.addMonthKey(S.month, i - n + 1));
+const table = (head, rows) => `<details><summary>Ver em tabela</summary><table><tr>${head.map((h) => `<th>${h}</th>`).join('')}</tr>${rows.map((l) => `<tr>${l.map((v) => `<td class="num">${v}</td>`).join('')}</tr>`).join('')}</table></details>`;
+const merchants = (list) => list.map((g) => `<button class="row" data-act="find" data-id="${esc(g.name)}"><span>${esc(g.name)}<small>${g.count} ${g.count === 1 ? 'lançamento' : 'lançamentos'}</small></span><span class="num">${C.money(g.total)}</span></button>`).join('');
+
+const DASH = {
+  mes() {
+    const t = C.today();
+    const total = S.accounts.filter((a) => a.type === 'conta').reduce((s, a) => s + C.balance(a, S.tx, t), 0);
+    const m = C.monthSummary(S.tx, S.month, S.categories);
+    const cats = [...m.byCategory].filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    const max = cats[0]?.[1] ?? 1;
+    const top = C.topMerchants(S.tx.filter((x) => x.date.startsWith(S.month)), S.categories);
+    return `<section class="card feature"><span class="muted">Saldo em contas hoje</span><div class="hero num ${total < 0 ? 'bad' : ''}">${big(total)}</div>
+        <div class="tiles">${[['Receitas', m.receitas], ['Despesas', m.despesas], ['Resultado', m.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div></section>
+      ${pace()}
+      <section class="card"><h2>Despesas por categoria</h2>${cats.map(([id, v]) => `<button class="cat" data-act="cat-detail" data-id="${esc(id)}"><span><span>${esc(category(id)?.name ?? 'Sem categoria')}</span><span class="num">${C.money(v)} <span class="muted">${Math.round(v / m.despesas * 100)}%</span></span></span><span class="meter"><i style="width:${v / max * 100}%"></i></span></button>`).join('') || '<p class="muted">Nenhuma despesa neste mês.</p>'}
+        ${loose().length ? '<button class="link" data-act="organize">Organizar os sem categoria</button>' : ''}</section>
+      ${calendar()}
+      ${top.length ? `<section class="card"><h2>Onde mais gastei</h2>${merchants(top)}</section>` : ''}`;
+  },
+
+  tendencias() {
+    const keys = lastMonths(S.range), t = C.today();
+    const data = keys.map((k) => ({ k, ...C.monthSummary(S.tx, k, S.categories) }));
+    const active = data.filter((d) => d.receitas || d.despesas);
+    const head = `<div class="seg range" role="group" aria-label="Período">${[6, 12].map((n) => `<button data-act="range" data-id="${n}" aria-pressed="${n === S.range}">${n} meses</button>`).join('')}</div>`;
+    if (!active.length) return `${head}<div class="card muted">Nenhum movimento neste período.</div>`;
+    const sum = (f) => active.reduce((s, d) => s + d[f], 0);
+    const rate = sum('receitas') > 0 ? Math.round(sum('resultado') / sum('receitas') * 100) : null;
+    const labels = keys.map((k, i) => (S.range === 6 || (keys.length - 1 - i) % 2 === 0 ? shortMonth(k) : ''));
+    const titles = keys.map((k) => monthName(k)), at = keys.length - 1;
+    const first = S.tx.at(-1)?.date.slice(0, 7) ?? S.month;
+    const evolution = (type) => keys.map((k) => (k < first || k > t.slice(0, 7) ? null
+      : S.accounts.filter((a) => a.type === type).reduce((s, a) => s + C.balance(a, S.tx, k === t.slice(0, 7) ? t : `${k}-31`), 0)));
+    const saldo = [{ name: 'Contas', color: 's1', area: true, values: evolution('conta') }];
+    if (investments().length) saldo.push({ name: 'Investimentos', color: 's3', values: evolution('investimento') });
+    const cmp = C.compareToAverage(S.tx, S.month, S.categories);
+    return `${head}
+      <section class="card feature"><div class="tiles pair"><div><span class="muted">Despesa média mensal</span><b class="num">${C.money(Math.round(sum('despesas') / active.length))}</b></div><div><span class="muted">${rate !== null && rate < 0 ? 'Gastei além da receita' : 'Sobrou da receita'}</span><b class="num ${rate < 0 ? 'bad' : ''}">${rate === null ? '–' : `${Math.abs(rate)}%`}</b></div></div></section>
+      <section class="card"><h2>Receitas e despesas</h2>${chart('fluxo', { type: 'group', labels, titles, at, width: chartWidth(), money: C.money, label: 'Receitas e despesas por mês',
+        series: [{ name: 'Receitas', color: 's1', values: data.map((d) => d.receitas) }, { name: 'Despesas', color: 's2', values: data.map((d) => d.despesas) }],
+        note: (i) => (data[i].receitas || data[i].despesas ? `${data[i].resultado < 0 ? 'Faltou' : 'Sobrou'} ${C.money(Math.abs(data[i].resultado))}` : 'Sem movimento') })}
+        ${table(['Mês', 'Receitas', 'Despesas'], data.map((d) => [shortMonth(d.k), C.money(d.receitas), C.money(d.despesas)]))}</section>
+      ${saldo[0].values.some((v) => v !== null) ? `<section class="card"><h2>Evolução do saldo</h2>${chart('saldo', { type: 'line', labels, titles, at: Math.max(0, keys.findLastIndex((k) => k <= t.slice(0, 7))), width: chartWidth(), money: C.money, label: 'Saldo no fim de cada mês', series: saldo, note: (i) => (keys[i] === t.slice(0, 7) ? 'Posição de hoje' : 'No fim do mês') })}
+        ${table(['Mês', ...saldo.map((x) => x.name)], keys.map((k, i) => [shortMonth(k), ...saldo.map((x) => (x.values[i] === null ? '–' : C.money(x.values[i])))]))}</section>` : ''}
+      <section class="card"><h2>Este mês contra a média</h2><p class="muted">${cmp.months ? `Gastos de ${monthName(S.month)}${S.month === t.slice(0, 7) ? ', ainda em andamento,' : ''} comparados à média ${cmp.months === 1 ? 'do mês anterior' : `dos ${cmp.months} meses anteriores com movimento`}.` : 'É preciso ter pelo menos um mês anterior com movimento.'}</p>
+        ${cmp.rows.slice(0, 8).map((x) => `<button class="row" data-act="cat-detail" data-id="${esc(x.id)}"><span>${esc(category(x.id)?.name ?? 'Sem categoria')}<small>${C.money(x.value)} · média ${C.money(x.average)}</small></span><span class="num ${x.diff > 0 ? 'bad' : 'good'}">${x.diff > 0 ? '▲' : '▼'} ${C.money(Math.abs(x.diff))}<small>${x.diff > 0 ? 'acima' : 'abaixo'}</small></span></button>`).join('')}</section>`;
+  },
+
+  cartoes() {
+    if (!cards().length) return '<div class="card"><h2>Nenhum cartão cadastrado</h2><p class="muted">Cadastre um cartão para ver as próximas faturas e as parcelas.</p><button class="primary" data-act="new-account">Criar cartão</button></div>';
+    const key = cards().map((a) => C.invoiceKey(C.today(), a.closeDay, a.dueDay)).sort()[0];
+    const next = C.upcomingInvoices(S.tx, cards(), key);
+    const pending = cards().flatMap((a) => C.pendingInstallments(S.tx, a)).filter((p) => p.end >= key);
+    // Conta só as parcelas que ainda não venceram, mesmo que a última fatura importada seja antiga.
+    const months = (p) => next.length && Array.from({ length: p.left }, (_, i) => C.addMonthKey(p.from, i + 1)).filter((k) => k >= key).length;
+    const total = pending.reduce((s, p) => s + p.amount * months(p), 0);
+    const open = cards().reduce((s, a) => s - C.balance(a, S.tx), 0);
+    return `<section class="card feature"><div class="tiles pair"><div><span class="muted">Já lançado em aberto</span><b class="num">${C.money(open)}</b></div><div><span class="muted">Parcelas previstas</span><b class="num">${C.money(total)}</b></div></div></section>
+      <section class="card"><h2>Próximas faturas</h2>${chart('faturas', { type: 'stack', labels: next.map((m) => shortMonth(m.key)), titles: next.map((m) => `Vence em ${monthName(m.key)}`), at: 0, width: chartWidth(), money: C.money, label: 'Valor das próximas faturas',
+        series: [{ name: 'Lançado', color: 's1', values: next.map((m) => m.booked) }, { name: 'Parcelas previstas', color: 's2', values: next.map((m) => m.planned) }], note: (i) => `Total: ${C.money(next[i].booked + next[i].planned)}` })}
+        <p class="muted">As parcelas previstas são calculadas pela última fatura importada. Novas compras não estão incluídas.</p>
+        ${table(['Vencimento', 'Lançado', 'Previsto'], next.map((m) => [shortMonth(m.key), C.money(m.booked), C.money(m.planned)]))}</section>
+      ${pending.length ? `<section class="card"><h2>Parcelas em andamento</h2>${pending.map((p) => { const left = months(p); return `<button class="row" data-act="find" data-id="${esc(p.name)}"><span>${esc(p.name)}<small>${left === 1 ? 'Falta 1 parcela' : `Faltam ${left} parcelas`} de ${C.money(p.amount)} · até ${monthName(p.end, { month: 'short', year: 'numeric' })}</small><span class="meter"><i style="width:${(p.of - left) / p.of * 100}%"></i></span></span><span class="num">${C.money(p.amount * left)}</span></button>`; }).join('')}</section>` : ''}`;
+  },
+};
+
+/** Gasto acumulado dia a dia contra o mês anterior. */
+function pace() {
+  const t = C.today(), prevKey = C.addMonthKey(S.month, -1), current = S.month === t.slice(0, 7);
+  const day = C.dailySpend(S.tx, S.month, S.categories), before = C.dailySpend(S.tx, prevKey, S.categories);
+  if (!day.some(Boolean) && !before.some(Boolean)) return '';
+  const n = Math.max(day.length, before.length), last = current ? Number(t.slice(8)) : day.length;
+  const fit = (l, end) => { const c = C.cumulative(l); return Array.from({ length: n }, (_, i) => (i < end ? c[i] : null)); };
+  const a = fit(day, last), b = fit(before, before.length), name = monthName(prevKey, { month: 'long' });
+  const note = (i) => {
+    if (a[i] === null) return current && i < day.length ? 'Dia ainda não chegou' : '';
+    const d = a[i] - (b[i] ?? b[before.length - 1]);
+    return d ? `${C.money(Math.abs(d))} ${d > 0 ? 'a mais' : 'a menos'} que em ${name}` : `Igual a ${name}`;
+  };
+  return `<section class="card"><h2>Ritmo de gastos</h2>${chart('ritmo', { type: 'line', at: last - 1, width: chartWidth(), money: C.money, label: 'Gasto acumulado por dia', note,
+    labels: Array.from({ length: n }, (_, i) => ([1, 10, 20, n].includes(i + 1) ? i + 1 : '')), titles: Array.from({ length: n }, (_, i) => `Até o dia ${i + 1}`),
+    series: [{ name: monthName(S.month, { month: 'long' }), color: 's1', area: true, values: a }, { name, color: 's0', values: b }] })}
+    ${table(['Até o dia', monthName(S.month, { month: 'short' }), monthName(prevKey, { month: 'short' })], [5, 10, 15, 20, 25, n].map((d) => [d, a[d - 1] === null ? '–' : C.money(a[d - 1]), b[d - 1] === null ? '–' : C.money(b[d - 1])]))}</section>`;
+}
+
+/** Calendário: quanto mais forte a cor, maior o gasto do dia. */
+function calendar() {
+  const days = C.dailySpend(S.tx, S.month, S.categories), max = Math.max(...days);
+  if (max <= 0) return '';
+  const t = C.today();
+  const sel = S.day && S.day <= days.length ? S.day : (S.month === t.slice(0, 7) ? days.slice(0, Number(t.slice(8))) : days).findLastIndex((v) => v > 0) + 1 || days.indexOf(max) + 1;
+  const date = `${S.month}-${String(sel).padStart(2, '0')}`, list = S.tx.filter((x) => x.date === date);
+  const blank = new Date(`${S.month}-01T12:00`).getDay();
+  // Raiz quadrada: um dia muito caro não apaga a diferença entre os demais.
+  const level = (v) => (v > 0 ? Math.max(1, Math.ceil(Math.sqrt(v / max) * 5)) : 0);
+  return `<section class="card"><h2>Gastos por dia</h2><div class="cal" aria-hidden="true">${['D', 'S', 'T', 'Q', 'Q', 'S', 'S'].map((d) => `<span class="muted">${d}</span>`).join('')}</div>
+    <div class="cal">${'<span></span>'.repeat(blank)}${days.map((v, i) => `<button class="h${level(v)}" data-act="day" data-id="${i + 1}" aria-pressed="${i + 1 === sel}" aria-label="Dia ${i + 1}: ${C.money(v)}">${i + 1}</button>`).join('')}</div>
+    <div class="scale muted" aria-hidden="true">Menos ${[1, 2, 3, 4, 5].map((n) => `<i class="h${n}"></i>`).join('')} Mais</div>
+    <div class="bar daysum"><b>${dayName(date)}</b><b class="num">${C.money(days[sel - 1])}</b></div>${list.map(txRow).join('') || '<p class="muted">Nenhum lançamento neste dia.</p>'}</section>`;
+}
+
+function categoryDetail(id) {
+  const keys = lastMonths(6), values = keys.map((k) => C.monthSummary(S.tx, k, S.categories).byCategory.get(id) ?? 0);
+  const name = category(id)?.name ?? 'Sem categoria', budget = category(id)?.budget;
+  const top = C.topMerchants(S.tx.filter((t) => t.date.startsWith(S.month) && (t.categoryId ?? '') === id), S.categories);
+  sheet(name, `${chart('categoria', { type: 'group', labels: keys.map(shortMonth), titles: keys.map((k) => monthName(k)), at: 5, width: chartWidth(40), money: C.money, label: `${name} por mês`,
+    series: [{ name: 'Gasto', color: 's1', values }], note: (i) => (budget ? (values[i] > budget ? `Passou ${C.money(values[i] - budget)} do limite atual` : `Dentro do limite atual de ${C.money(budget)}`) : '') })}
+    <h2 style="margin-top:20px">Em ${monthName(S.month)}</h2>${merchants(top) || '<p class="muted">Nenhum gasto neste mês.</p>'}
+    <button type="button" class="primary" data-act="find" data-id="${esc(name)}">Ver lançamentos</button>`);
+}
+
+const loose = () => S.tx.filter((t) => !t.categoryId && t.kind !== 'transferencia');
+
+/** Categoriza de uma vez os lançamentos do mesmo estabelecimento. */
+function organize() {
+  const groups = new Map();
+  let anonymous = 0;
+  for (const t of loose()) {
+    const k = C.learnKey(C.baseDesc(t.desc));
+    if (!k) { anonymous++; continue; }
+    const g = groups.get(t.kind + k) ?? { name: C.baseDesc(t.desc), kind: t.kind, total: 0, items: [] };
+    g.total += t.amount;
+    g.items.push(t);
+    groups.set(t.kind + k, g);
+  }
+  const list = [...groups.values()].sort((a, b) => b.total - a.total);
+  sheet('Organizar categorias', `<p class="muted">Confira as sugestões e complete o que faltar.${anonymous ? ` ${anonymous} ${anonymous === 1 ? 'lançamento sem identificação, como Pix enviado, precisa' : 'lançamentos sem identificação, como Pix enviado, precisam'} ser editados um a um em Lançamentos.` : ''}</p>
+    ${list.map((g, i) => { const sel = C.suggestCategory(g.name, S.categories, g.kind === 'receita'); return `<div class="org"><span>${esc(g.name)}<small>${g.items.length} ${g.items.length === 1 ? 'lançamento' : 'lançamentos'} · ${C.money(g.total)}</small></span><select name="g${i}" aria-label="Categoria de ${esc(g.name)}"><option value="">Sem categoria</option>${options(S.categories.filter((c) => c.kind === g.kind), sel)}</select></div>`; }).join('')}`,
+  list.length ? async (f) => {
+    const changed = list.flatMap((g, i) => (f[`g${i}`] ? g.items.map((t) => ({ ...t, categoryId: f[`g${i}`] })) : []));
+    need(changed.length, 'Escolha pelo menos uma categoria.');
+    await db.put('tx', ...changed);
+    await done(`${changed.length} ${changed.length === 1 ? 'lançamento organizado' : 'lançamentos organizados'}`);
+  } : null);
 }
 
 function txRow(t) {
@@ -369,6 +491,7 @@ function prepare() {
     const other = prev?.kind === 'transferencia' && (prev.accountId === acc.id ? prev.toAccountId : prev.accountId);
     let cat = other ? (other === acc.id ? '' : `T:${other}`) : prev?.categoryId ?? '';
     if (payment && !isCard && !cat && cards().length === 1) cat = `T:${cards()[0].id}`;
+    if (!cat && !payment && !invest) cat = C.suggestCategory(r.desc, S.categories, r.amount > 0);
     if (invest && !cat && investments().length === 1) cat = `T:${investments()[0].id}`;
     return { ...r, cat, payment, invest, on: !r.imported && !r.similar && !(payment && isCard) };
   });
@@ -460,9 +583,13 @@ function settings() {
 const ACTIONS = {
   close: () => dlg.close(),
   tab: (id) => { S.tab = id; S.search = ''; S.account = ''; render(); scrollTo(0, 0); },
-  month: (n) => { S.month = C.addMonthKey(S.month, Number(n)); render(); },
-  'go-month': (k) => { S.month = k; render(); },
-  'cat-tx': (id) => { S.tab = 'lancamentos'; S.search = category(id)?.name ?? 'Sem categoria'; render(); scrollTo(0, 0); },
+  month: (n) => { S.month = C.addMonthKey(S.month, Number(n)); S.day = 0; render(); },
+  dash: (id) => { S.dash = id; render(); },
+  range: (n) => { S.range = Number(n); render(); },
+  day: (n) => { S.day = Number(n); render(); },
+  'cat-detail': categoryDetail,
+  organize,
+find: (name) => { if (dlg.open) dlg.close(); S.tab = 'lancamentos'; S.search = name; S.account = ''; render(); scrollTo(0, 0); },
   'new-tx': () => txSheet(),
   'edit-tx': (id) => txSheet(byId(S.tx, id)),
   'new-account': () => accountSheet(),
@@ -537,6 +664,15 @@ document.addEventListener('change', (e) => {
     case 'flip': imp.flip = el.checked; prepare(); review(); break;
     case 'due': if (C.validDate(el.value)) { imp.due = el.value; prepare(); review(); } break;
   }
+});
+
+// Girar o aparelho ou mudar a largura refaz os gráficos no tamanho certo.
+let width = innerWidth, resizeTimer;
+addEventListener('resize', () => {
+  if (innerWidth === width) return;
+  width = innerWidth;
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(render, 150);
 });
 
 // ---------- início ----------
