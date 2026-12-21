@@ -7,7 +7,7 @@ import { glide, roll, ring, pickSlice, slider, bindSlider } from './ui.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const dlg = $('#sheet');
-const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, limit: 300, pass: '', slice: null };
+const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, limit: 300, pass: '', slice: null, comp: true };
 
 const byId = (list, id) => list.find((x) => x.id === id);
 const account = (id) => byId(S.accounts, id);
@@ -57,7 +57,7 @@ function toast(msg, undo) {
     b.textContent = 'Desfazer';
     b.onclick = async () => {
       b.disabled = true;
-      try { await undo(); await reload(); toast('Exclusão desfeita'); } catch (x) { console.error(x); toast('Não foi possível desfazer.'); }
+      try { await undo(); await reload(); toast('Desfeito'); } catch (x) { console.error(x); toast('Não foi possível desfazer.'); }
     };
     toastEl.append(b);
   }
@@ -148,12 +148,14 @@ const VIEWS = {
       && (!S.account || t.accountId === S.account || t.toAccountId === S.account)
       && (!q || C.normalize(`${t.desc} ${t.kind === 'transferencia' ? 'transferencia' : category(t.categoryId)?.name ?? 'sem categoria'}`).includes(q)));
     const shown = list.slice(0, S.limit), sum = C.monthSummary(list, '', S.categories);
+    const span = statement();
     const days = Map.groupBy ? Map.groupBy(shown, (t) => t.date) : shown.reduce((m, t) => m.set(t.date, [...(m.get(t.date) ?? []), t]), new Map());
     return `<button class="action" data-act="import">${IMPORT}<span><b>Importar extrato ou fatura</b><small>OFX, CSV ou PDF</small></span></button>
       <div class="two" style="margin-top:12px"><input class="search" type="search" data-in="search" placeholder="Buscar" aria-label="Buscar" value="${esc(S.search)}">
       <select class="search" data-in="account" aria-label="Conta"><option value="">Todas as contas</option>${options(S.accounts, S.account)}</select></div>
-      ${list.length ? `<section class="card totals"><div class="tiles">${[['Receitas', sum.receitas], ['Despesas', sum.despesas], ['Resultado', sum.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div><p class="muted">${list.length} ${list.length === 1 ? 'lançamento' : 'lançamentos'}. Transferências não entram nos totais.</p></section>` : ''}
-      ${[...days].map(([d, l]) => `<h3 class="day"><span>${dayName(d)}</span><span class="num">${C.money(l.reduce((s, t) => s + (t.kind === 'transferencia' ? 0 : C.signed(t)), 0))}</span></h3><div class="group">${l.map(txRow).join('')}</div>`).join('') || '<div class="card muted">Nenhum lançamento encontrado neste período.</div>'}
+      ${q ? '' : breakdown(span)}
+      ${list.length ? `<section class="card totals"><h2>Lançamentos do período</h2><div class="tiles">${[['Receitas', sum.receitas], ['Despesas', sum.despesas], ['Resultado', sum.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div><p class="muted">${list.length} ${list.length === 1 ? 'lançamento' : 'lançamentos'}. Inclui compras no cartão; transferências não entram.</p></section>` : ''}
+      ${[...days].map(([d, l]) => `<h3 class="day"><span>${dayName(d)}</span><span class="num">${q || !span.byDay.has(d) ? C.money(l.reduce((s, t) => s + (t.kind === 'transferencia' ? 0 : C.signed(t)), 0)) : `${span.card ? 'Devia' : 'Saldo'} ${C.money(span.byDay.get(d))}`}</span></h3><div class="group">${l.map(txRow).join('')}</div>`).join('') || '<div class="card muted">Nenhum lançamento encontrado neste período.</div>'}
       ${list.length > shown.length ? `<button class="primary" data-act="more">Mostrar mais ${Math.min(300, list.length - shown.length)}</button>` : ''}`;
   },
 
@@ -193,6 +195,61 @@ const VIEWS = {
     }).join('')}</div><button class="primary" data-act="new-account">Nova conta ou cartão</button>`;
   },
 };
+
+// ---------- saldo do período ----------
+
+/** Período e contas em foco: a conta filtrada ou, sem filtro, todas as contas bancárias. */
+function statement() {
+  const t = C.today(), p = S.period, picked = account(S.account);
+  const scope = picked ? [picked] : S.accounts.filter((a) => a.type === 'conta');
+  const ids = new Set(scope.map((a) => a.id));
+  const mine = S.tx.filter((x) => ids.has(x.accountId) || ids.has(x.toAccountId));
+  let from = p?.from ?? `${S.month}-01`, to = p?.to ?? C.addDays(`${C.addMonthKey(S.month, 1)}-01`, -1);
+  if (p?.id === 'tudo') from = [mine.at(-1)?.date ?? t, t].sort()[0];
+  // Período que passa de hoje: vai só até hoje ou até o último lançamento futuro, se houver.
+  if (to > t) {
+    const lastDate = mine.find((x) => x.date <= to)?.date ?? t, end = lastDate > t ? lastDate : t;
+    if (end >= from) to = end;
+  }
+  const card = picked?.type === 'cartao', sign = card ? -1 : 1;
+  const days = scope.length ? C.dailyBalances(S.tx, scope, from, to).map((d) => ({ ...d, value: d.value * sign })) : [];
+  return { scope, from, to, card, sign, days, byDay: new Map(days.map((d) => [d.date, d.value])), future: to > t };
+}
+
+function breakdown({ scope, from, to, card, sign, days, future }) {
+  if (!scope.length) return '';
+  const r = C.balanceBreakdown(S.tx, S.accounts, scope, from, to);
+  const names = card ? { entradas: 'Estornos e créditos', saidas: 'Compras', conta: 'Pagamentos', cartao: 'Outros cartões', investimento: 'Investimentos' }
+    : { entradas: 'Entradas', saidas: 'Saídas', cartao: 'Pagamento de cartão', investimento: r.investimento > 0 ? 'Resgates, menos aplicações' : 'Aplicações, menos resgates', conta: 'Outras contas' };
+  const lines = [['entradas', r.entradas], ['saidas', -r.saidas], ['cartao', r.cartao], ['investimento', r.investimento], ['conta', r.conta]]
+    .filter(([k, v]) => v || k === 'entradas' || k === 'saidas').map(([k, v]) => [names[k], v * sign]);
+  const who = scope.length === 1 ? scope[0].name : 'Todas as contas bancárias';
+  const word = card ? 'Dívida' : 'Saldo', closing = r.closing * sign;
+  const step = Math.max(1, Math.ceil(days.length / 370)), pts = days.filter((_, i) => (days.length - 1 - i) % step === 0);
+  const marks = new Set([0, Math.round((pts.length - 1) / 2), pts.length - 1]);
+  return `<details class="card comp" ${S.comp ? 'open' : ''}><summary><span><span class="muted">${esc(who)} · ${future ? 'previsto para' : `${word.toLowerCase()} em`} ${shortDate(to)}</span><span class="hero num ${!card && closing < 0 ? 'bad' : ''}">${big(closing)}</span></span>${CARET}</summary>
+    <dl><div><dt>${word} antes de ${shortDate(from)}</dt><dd class="num">${C.money(r.opening * sign)}</dd></div>
+      ${lines.map(([n, v]) => `<div><dt>${n}</dt><dd class="num">${v > 0 ? '+' : ''}${C.money(v)}</dd></div>`).join('')}
+      <div class="sum"><dt>${word} em ${shortDate(to)}</dt><dd class="num">${C.money(closing)}</dd></div></dl>
+    ${pts.length > 1 ? chart('extrato', { type: 'line', at: pts.length - 1, width: chartWidth(), height: 160, money: C.money, label: `${word} por dia`, labels: pts.map((d, i) => (marks.has(i) ? shortDate(d.date).slice(0, 5) : '')), titles: pts.map((d) => dayName(d.date)),
+      series: [{ name: `${word} no fim do dia`, color: 's1', area: true, values: pts.map((d) => d.value) }] }) : ''}
+    ${scope.length === 1 && !card ? `<button class="link" data-act="fix-balance" data-id="${esc(scope[0].id)}" data-date="${future ? C.today() : to}">O saldo do banco é outro? Corrigir</button>` : ''}</details>`;
+}
+
+/** Recalcula o saldo inicial a partir de um saldo conhecido em uma data. */
+function fixBalance(id, el) {
+  const a = account(id), date = el.dataset.date, now = C.balance(a, S.tx, date);
+  sheet('Corrigir saldo', `<p class="muted">Informe o saldo que o banco mostra no fim de um dia. O app ajusta o saldo inicial de ${esc(a.name)}, e todos os dias, antes e depois, passam a bater com ele. Nenhum lançamento é alterado.</p>
+    ${field('Data', `<input type="date" name="date" value="${date}" max="${C.today()}">`)}${moneyField('Saldo no banco nesse dia', 'value', now, 'big')}
+    <label class="check"><input type="checkbox" name="neg" ${now < 0 ? 'checked' : ''}>Saldo negativo</label>`,
+  async (f) => {
+    need(C.validDate(f.date), 'Informe uma data válida.');
+    need(f.value !== '', 'Informe o saldo.');
+    const known = readMoney(f.value) * (f.neg ? -1 : 1), diff = known - C.balance(a, S.tx, f.date);
+    await db.put('accounts', { ...a, initial: a.initial + diff });
+    await done(diff ? `Saldo ajustado em ${C.money(diff)}` : 'O saldo já estava certo', diff ? () => db.put('accounts', a) : undefined);
+  });
+}
 
 // ---------- painel ----------
 
@@ -727,6 +784,7 @@ const ACTIONS = {
       b.nextElementSibling.inert = b.dataset.id !== id;
     }
   },
+  'fix-balance': fixBalance,
   statement: (id) => { S.tab = 'lancamentos'; S.account = id; S.search = ''; render(); scrollTo(0, 0); },
   day: (n) => { S.day = Number(n); render(); },
   'cat-detail': categoryDetail,
@@ -777,6 +835,8 @@ document.addEventListener('click', async (e) => {
     if (err) err.textContent = x.message; else toast(x.message || 'Não foi possível concluir.');
   }
 });
+
+document.addEventListener('toggle', (e) => { if (e.target.matches?.('.comp')) S.comp = e.target.open; }, true);
 
 // Fatias do anel são SVG: Enter e espaço precisam ser tratados.
 document.addEventListener('keydown', (e) => {

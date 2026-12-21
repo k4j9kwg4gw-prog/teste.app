@@ -160,3 +160,9 @@ svg.plot { width: 100%; height: auto; stroke: none; touch-action: pan-y; cursor:
 
 #toast { display: flex; align-items: center; gap: 14px; width: max-content; border-radius: 14px; box-shadow: 0 6px 24px rgb(0 0 0 / .25); transform: translate(-50%, 12px); transition: opacity .2s, transform .3s cubic-bezier(.3, 1.4, .5, 1); z-index: 5; } #toast.on { transform: translate(-50%, 0); } #toast.on button { pointer-events: auto; }
 #toast button { font-weight: 700; color: inherit; text-decoration: underline; text-underline-offset: 3px; margin: -8px 0; }
+
+/* ---------- saldo do período ---------- */
+.comp { padding-bottom: 14px; } .comp > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; list-style: none; padding: 0 0 6px; color: var(--text); cursor: pointer; } .comp > summary::-webkit-details-marker { display: none; }
+.comp > summary > span, .comp .hero { display: block; } .comp .hero { font-size: 32px; } .comp > summary svg { color: var(--muted); transition: transform .25s; } .comp[open] > summary svg { transform: rotate(180deg); }
+.comp dl { margin: 8px 0 18px; } .comp dl div { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; font-size: 15px; border-top: 1px solid var(--line); } .comp dt { color: var(--muted); } .comp dd { margin: 0; font-weight: 600; } .comp .sum dt { color: var(--text); font-weight: 700; }
+.comp .read { min-height: 72px; } .comp .extra { display: none; }

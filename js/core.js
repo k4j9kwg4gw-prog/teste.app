@@ -126,6 +126,36 @@ export function balance(account, txs, until) {
   return txs.reduce((s, t) => (until && t.date > until ? s : s + effect(t, account.id)), account.initial || 0);
 }
 
+/**
+ * Como o saldo do conjunto de contas foi de `opening` (véspera de `from`) a `closing` (fim de `to`).
+ * Transferência entre contas do próprio conjunto se anula; as demais são separadas pelo tipo da outra conta.
+ */
+export function balanceBreakdown(txs, accounts, scope, from, to) {
+  const ids = new Set(scope.map((a) => a.id)), types = new Map(accounts.map((a) => [a.id, a.type]));
+  const total = (until) => scope.reduce((s, a) => s + balance(a, txs, until), 0);
+  const r = { opening: total(addDays(from, -1)), entradas: 0, saidas: 0, cartao: 0, investimento: 0, conta: 0, closing: total(to) };
+  for (const t of txs) {
+    if (t.date < from || t.date > to) continue;
+    if (t.kind !== 'transferencia') {
+      if (ids.has(t.accountId)) r[t.kind === 'receita' ? 'entradas' : 'saidas'] += t.amount;
+      continue;
+    }
+    const out = ids.has(t.accountId), into = ids.has(t.toAccountId);
+    if (out !== into) r[types.get(out ? t.toAccountId : t.accountId)] += out ? -t.amount : t.amount;
+  }
+  return r;
+}
+
+/** Saldo do conjunto no fim de cada dia do período. */
+export function dailyBalances(txs, scope, from, to) {
+  const moves = new Map();
+  for (const t of txs) if (t.date >= from && t.date <= to) moves.set(t.date, (moves.get(t.date) ?? 0) + scope.reduce((s, a) => s + effect(t, a.id), 0));
+  let value = scope.reduce((s, a) => s + balance(a, txs, addDays(from, -1)), 0);
+  const days = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) days.push({ date: d, value: (value += moves.get(d) ?? 0) });
+  return days;
+}
+
 export const signed = (t) => (t.kind === 'despesa' ? -t.amount : t.amount);
 
 /** Totais do mês. Transferência não é receita nem despesa; estorno em categoria de despesa abate a despesa. */

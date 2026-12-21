@@ -1,6 +1,6 @@
 // Ao publicar qualquer alteração, aumente VERSION: é o que faz o iPhone baixar os arquivos novos.
 const PREFIX = 'controle-financeiro-';
-const VERSION = PREFIX + 'v7';
+const VERSION = PREFIX + 'v8';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/charts.js', 'js/ui.js', 'js/core.js', 'js/db.js', 'js/importers.js',
