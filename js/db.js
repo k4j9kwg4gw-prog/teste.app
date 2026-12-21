@@ -40,6 +40,13 @@ export async function loadAll() {
 export const put = (store, ...items) => write([store], (s) => items.forEach((i) => s(store).put(i)));
 export const remove = (store, ...ids) => write([store], (s) => ids.forEach((id) => s(store).delete(id)));
 
+/** Volta ao estado de instalação: apaga tudo e grava só as categorias padrão, na mesma transação. */
+export const reset = (categories) => write(STORES, (s) => {
+  STORES.forEach((k) => s(k).clear());
+  categories.forEach((c) => s('categories').put(c));
+  s('meta').put({ id: 'seed', value: 1 });
+});
+
 export const replaceAll = (data) => write(['accounts', 'categories', 'tx'], (s) => {
   for (const k of ['accounts', 'categories', 'tx']) {
     s(k).clear();

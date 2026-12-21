@@ -121,3 +121,4 @@ svg.plot { width: 100%; height: auto; stroke: none; touch-action: pan-y; cursor:
 .daysum { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
 .row .num small { text-align: right; font-weight: 400; } .row .meter { max-width: 220px; margin-top: 8px; } #sheet .body > .chart { margin-top: 4px; }
 .org { padding: 12px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; } .org small { display: block; color: var(--muted); } .org select { width: 100%; min-height: 44px; margin-top: 8px; border: 0; border-radius: 12px; background: var(--field); padding: 0 10px; font-size: 16px; }
+.destroy { background: #b3261e; color: #fff; }

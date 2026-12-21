@@ -29,6 +29,8 @@ const DEFAULTS = {
   receita: ['Salário', 'Rendimentos', 'Outras receitas'],
 };
 
+const defaultCategories = () => Object.entries(DEFAULTS).flatMap(([kind, l]) => l.map((name) => ({ id: C.uid(), kind, name, budget: null })));
+
 async function reload() {
   Object.assign(S, await db.loadAll());
   const name = (a, b) => a.name.localeCompare(b.name, 'pt-BR');
@@ -40,11 +42,14 @@ async function reload() {
 }
 
 let toastTimer;
+const toastEl = $('#toast');
 function toast(msg) {
-  $('#toast').textContent = msg;
-  $('#toast').classList.add('on');
+  // Com uma janela aberta, o aviso precisa estar dentro dela para não ficar escondido atrás.
+  (dlg.open ? dlg : document.body).append(toastEl);
+  toastEl.textContent = msg;
+  toastEl.classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $('#toast').classList.remove('on'), 3500);
+  toastTimer = setTimeout(() => toastEl.classList.remove('on'), 3500);
 }
 
 // ---------- telas ----------
@@ -566,7 +571,8 @@ function settings() {
     <h2 style="margin-top:12px">Backup</h2><p class="muted">Os dados ficam só neste aparelho. Remover o app da Tela de Início apaga tudo. Último backup: ${last ? new Date(last).toLocaleDateString('pt-BR') : 'nunca'}.</p>
     <button type="button" class="primary" data-act="backup">Fazer backup</button>
     ${field('Restaurar um backup', '<input type="file" name="file" class="file">')}
-    <p class="muted">Restaurar substitui todos os dados atuais. O arquivo de backup não é criptografado: guarde em local seguro.</p>`,
+    <p class="muted">Restaurar substitui todos os dados atuais. O arquivo de backup não é criptografado: guarde em local seguro.</p>
+    <button type="button" class="danger" data-act="wipe">Apagar todos os dados</button>`,
   async (f) => {
     need(f.file?.size, 'Escolha o arquivo de backup.');
     let json;
@@ -576,6 +582,22 @@ function settings() {
     await db.replaceAll(data);
     await done('Backup restaurado');
   }, 'Restaurar');
+}
+
+function wipe() {
+  sheet('Apagar todos os dados', `
+    <p>Serão apagados deste aparelho ${S.tx.length} ${S.tx.length === 1 ? 'lançamento' : 'lançamentos'}, ${S.accounts.length} ${S.accounts.length === 1 ? 'conta' : 'contas'}, os limites e as categorias que você criou. O app volta a ficar como recém-instalado.</p>
+    <p class="muted">Não dá para desfazer. Os extratos, faturas e backups salvos no app Arquivos não são apagados.</p>
+    <button type="button" class="link" data-act="backup">Fazer backup antes</button>`,
+  async () => {
+    if (!confirm('Apagar todos os dados do app? Não dá para desfazer.')) return;
+    await db.reset(defaultCategories());
+    imp = null;
+    Object.assign(S, { tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0 });
+    await done('Todos os dados foram apagados');
+    scrollTo(0, 0);
+  }, 'Apagar tudo');
+  $('.foot .primary', dlg).classList.add('destroy');
 }
 
 // ---------- eventos ----------
@@ -599,6 +621,7 @@ find: (name) => { if (dlg.open) dlg.close(); S.tab = 'lancamentos'; S.search = n
   invoice: (id, el) => invoiceSheet(account(id), el.dataset.key),
   import: importSheet,
   settings,
+  wipe,
   backup,
   'del-tx': async (id) => { if (confirm('Excluir este lançamento?')) { await db.remove('tx', id); await done('Lançamento excluído'); } },
   'del-group': async (id) => {
@@ -681,8 +704,7 @@ addEventListener('resize', () => {
   try {
     const { categories, meta } = await db.loadAll();
     if (!categories.length && !byId(meta, 'seed')) {
-      await db.put('categories', ...Object.entries(DEFAULTS).flatMap(([kind, l]) => l.map((name) => ({ id: C.uid(), kind, name, budget: null }))));
-      await db.put('meta', { id: 'seed', value: 1 });
+      await db.reset(defaultCategories());
     }
     await reload();
     navigator.storage?.persist?.();
