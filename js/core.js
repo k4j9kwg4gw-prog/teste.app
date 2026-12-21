@@ -31,6 +31,21 @@ export function addMonths(date, n) {
   return `${key}-${pad(Math.min(Number(date.slice(8)), daysInMonth(y, m)))}`;
 }
 
+export function addDays(date, n) {
+  const d = new Date(`${date}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Atalhos de período da lista de lançamentos (datas inclusivas). */
+export const periodPresets = (now) => [
+  { id: '7', label: 'Últimos 7 dias', from: addDays(now, -6), to: now },
+  { id: '30', label: 'Últimos 30 dias', from: addDays(now, -29), to: now },
+  { id: '90', label: 'Últimos 90 dias', from: addDays(now, -89), to: now },
+  { id: 'ano', label: 'Este ano', from: `${now.slice(0, 4)}-01-01`, to: `${now.slice(0, 4)}-12-31` },
+  { id: 'tudo', label: 'Tudo', from: '1970-01-01', to: '2200-12-31' },
+];
+
 /** Lê valor monetário e devolve centavos. dotDecimal: ponto sozinho é sempre decimal (OFX). */
 export function parseAmount(text, dotDecimal = false) {
   let s = String(text ?? '').replace(/R\$|\s|\u00a0/g, '').replace(/[−–]/g, '-');

@@ -6,7 +6,7 @@ import { chart } from './charts.js';
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const dlg = $('#sheet');
-const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0 };
+const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, limit: 300 };
 
 const byId = (list, id) => list.find((x) => x.id === id);
 const account = (id) => byId(S.accounts, id);
@@ -14,7 +14,7 @@ const category = (id) => byId(S.categories, id);
 const cards = () => S.accounts.filter((a) => a.type === 'cartao');
 const investments = () => S.accounts.filter((a) => a.type === 'investimento');
 const monthName = (k, o = { month: 'long', year: 'numeric' }) => new Date(`${k}-15T12:00`).toLocaleDateString('pt-BR', o);
-const dayName = (d) => new Date(`${d}T12:00`).toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short' });
+const dayName = (d) => new Date(`${d}T12:00`).toLocaleDateString('pt-BR', { weekday: 'short', day: 'numeric', month: 'short', ...(d.slice(0, 4) === C.today().slice(0, 4) ? {} : { year: 'numeric' }) });
 const shortDate = (d) => d.split('-').reverse().join('/');
 const sortTx = (l) => l.sort((a, b) => b.date.localeCompare(a.date) || (b.at ?? 0) - (a.at ?? 0));
 
@@ -59,11 +59,48 @@ const TITLES = { resumo: 'Resumo', lancamentos: 'Lançamentos', orcamento: 'Orç
 function render() {
   const y = scrollY;
   $('#top').innerHTML = `<div class="bar"><h1>${TITLES[S.tab]}</h1><button class="round" data-act="settings" aria-label="Ajustes">${GEAR}</button></div>
-    ${S.tab === 'contas' || (S.tab === 'resumo' && S.dash === 'cartoes') ? '' : `<div class="month"><button data-act="month" data-id="-1" aria-label="Mês anterior">‹</button><b>${monthName(S.month)}</b><button data-act="month" data-id="1" aria-label="Próximo mês">›</button></div>`}`;
+    ${S.tab === 'contas' || (S.tab === 'resumo' && S.dash === 'cartoes') ? '' : periodBar()}`;
   $('#view').innerHTML = VIEWS[S.tab]();
   for (const b of document.querySelectorAll('#tabs [data-id]')) b.toggleAttribute('aria-current', b.dataset.id === S.tab);
   scrollTo(0, y);
 }
+
+const CARET = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>';
+const activePeriod = () => (S.tab === 'lancamentos' ? S.period : null);
+
+function periodBar() {
+  const p = activePeriod();
+  const pick = `<button class="pick" data-act="period" aria-label="Escolher período: ${esc(p?.label ?? monthName(S.month))}"><b>${esc(p?.label ?? monthName(S.month))}</b>${CARET}</button>`;
+  return p ? `<div class="month">${pick}<button data-act="period-clear" aria-label="Voltar ao mês">×</button></div>`
+    : `<div class="month"><button data-act="month" data-id="-1" aria-label="Mês anterior">‹</button>${pick}<button data-act="month" data-id="1" aria-label="Próximo mês">›</button></div>`;
+}
+
+function setPeriod(p) {
+  S.period = p;
+  S.limit = 300;
+  if (dlg.open) dlg.close();
+  render();
+  scrollTo(0, 0);
+}
+
+/** Escolha do período: mês em qualquer aba; atalhos e datas livres em Lançamentos. */
+function periodSheet(year) {
+  const y = Number(year) || Number(S.month.slice(0, 4)), now = C.today(), p = activePeriod();
+  const free = S.tab === 'lancamentos';
+  const months = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`);
+  const [from, to] = p && p.id !== 'tudo' ? [p.from, p.to] : [`${S.month}-01`, C.addDays(`${C.addMonthKey(S.month, 1)}-01`, -1)];
+  sheet(free ? 'Período' : 'Escolher mês', `
+    ${free ? `<div class="chips">${C.periodPresets(now).map((x) => `<button type="button" data-act="preset" data-id="${x.id}" aria-pressed="${x.id === p?.id}">${x.label}</button>`).join('')}</div>` : ''}
+    <div class="month"><button type="button" data-act="period" data-id="${y - 1}" aria-label="Ano anterior">‹</button><b>${y}</b><button type="button" data-act="period" data-id="${y + 1}" aria-label="Próximo ano">›</button></div>
+    <div class="months">${months.map((k) => `<button type="button" data-act="pick-month" data-id="${k}" aria-pressed="${!p && k === S.month}" ${k === now.slice(0, 7) ? 'aria-current="date"' : ''} aria-label="${monthName(k)}">${monthName(k, { month: 'short' }).replace('.', '')}</button>`).join('')}</div>
+    ${free ? `<h2 style="margin-top:20px">Datas livres</h2><div class="two">${field('De', `<input type="date" name="from" value="${from}">`)}${field('Até', `<input type="date" name="to" value="${to}">`)}</div>` : ''}`,
+  free ? async (f) => {
+    need(C.validDate(f.from) && C.validDate(f.to), 'Informe as duas datas.');
+    need(f.from <= f.to, 'A data inicial deve ser anterior à final.');
+    setPeriod({ id: 'livre', from: f.from, to: f.to, label: rangeLabel(f.from, f.to) });
+  } : null, 'Aplicar datas');
+}
+const rangeLabel = (a, b) => (a === b ? shortDate(a) : `${shortDate(a)} a ${shortDate(b)}`);
 
 function notices() {
   let out = '';
@@ -90,14 +127,18 @@ const VIEWS = {
   lancamentos() {
     if (!S.accounts.length) return start();
     const q = C.normalize(S.search);
-    const list = S.tx.filter((t) => t.date.startsWith(S.month)
+    const p = S.period;
+    const list = S.tx.filter((t) => (p ? t.date >= p.from && t.date <= p.to : t.date.startsWith(S.month))
       && (!S.account || t.accountId === S.account || t.toAccountId === S.account)
       && (!q || C.normalize(`${t.desc} ${t.kind === 'transferencia' ? 'transferencia' : category(t.categoryId)?.name ?? 'sem categoria'}`).includes(q)));
-    const days = Map.groupBy ? Map.groupBy(list, (t) => t.date) : list.reduce((m, t) => m.set(t.date, [...(m.get(t.date) ?? []), t]), new Map());
+    const shown = list.slice(0, S.limit), sum = C.monthSummary(list, '', S.categories);
+    const days = Map.groupBy ? Map.groupBy(shown, (t) => t.date) : shown.reduce((m, t) => m.set(t.date, [...(m.get(t.date) ?? []), t]), new Map());
     return `<button class="action" data-act="import">${IMPORT}<span><b>Importar extrato ou fatura</b><small>OFX, CSV ou PDF</small></span></button>
       <div class="two" style="margin-top:12px"><input class="search" type="search" data-in="search" placeholder="Buscar" aria-label="Buscar" value="${esc(S.search)}">
       <select class="search" data-in="account" aria-label="Conta"><option value="">Todas as contas</option>${options(S.accounts, S.account)}</select></div>
-      ${[...days].map(([d, l]) => `<h3 class="day"><span>${dayName(d)}</span><span class="num">${C.money(l.reduce((s, t) => s + (t.kind === 'transferencia' ? 0 : C.signed(t)), 0))}</span></h3><div class="group">${l.map(txRow).join('')}</div>`).join('') || '<div class="card muted">Nenhum lançamento encontrado neste mês.</div>'}`;
+      ${list.length ? `<section class="card totals"><div class="tiles">${[['Receitas', sum.receitas], ['Despesas', sum.despesas], ['Resultado', sum.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div><p class="muted">${list.length} ${list.length === 1 ? 'lançamento' : 'lançamentos'}. Transferências não entram nos totais.</p></section>` : ''}
+      ${[...days].map(([d, l]) => `<h3 class="day"><span>${dayName(d)}</span><span class="num">${C.money(l.reduce((s, t) => s + (t.kind === 'transferencia' ? 0 : C.signed(t)), 0))}</span></h3><div class="group">${l.map(txRow).join('')}</div>`).join('') || '<div class="card muted">Nenhum lançamento encontrado neste período.</div>'}
+      ${list.length > shown.length ? `<button class="primary" data-act="more">Mostrar mais ${Math.min(300, list.length - shown.length)}</button>` : ''}`;
   },
 
   orcamento() {
@@ -352,6 +393,7 @@ function txSheet(t) {
     if (next.date !== t.date || next.accountId !== t.accountId) delete next.invoice;
     await db.put('tx', ...C.expandTx(next, isNew ? f.mode : 'unico', count));
     S.month = f.date.slice(0, 7);
+    if (S.period && (f.date < S.period.from || f.date > S.period.to)) S.period = null;
     await done('Lançamento salvo');
   });
   const form = $('form', dlg);
@@ -541,7 +583,10 @@ function review() {
       }
       return { ...base, kind: r.amount < 0 ? 'despesa' : 'receita', accountId: acc.id, categoryId: r.cat, ...(r.invoice ? { invoice: r.invoice } : {}) };
     }));
-    S.month = list.map((r) => r.date).sort().at(-1).slice(0, 7);
+    const dates = list.map((r) => r.date).sort(), from = dates[0], to = dates.at(-1);
+    S.month = to.slice(0, 7);
+    // Arquivo que passa de um mês para outro: mostra tudo o que acabou de entrar.
+    S.period = from.slice(0, 7) === S.month ? null : { id: 'livre', from, to, label: rangeLabel(from, to) };
     S.tab = 'lancamentos';
     await done(`${list.length} ${list.length === 1 ? 'lançamento importado' : 'lançamentos importados'}`);
   }, 'Importar selecionados');
@@ -593,7 +638,7 @@ function wipe() {
     if (!confirm('Apagar todos os dados do app? Não dá para desfazer.')) return;
     await db.reset(defaultCategories());
     imp = null;
-    Object.assign(S, { tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0 });
+    Object.assign(S, { tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null });
     await done('Todos os dados foram apagados');
     scrollTo(0, 0);
   }, 'Apagar tudo');
@@ -606,12 +651,17 @@ const ACTIONS = {
   close: () => dlg.close(),
   tab: (id) => { S.tab = id; S.search = ''; S.account = ''; render(); scrollTo(0, 0); },
   month: (n) => { S.month = C.addMonthKey(S.month, Number(n)); S.day = 0; render(); },
+  period: periodSheet,
+  'period-clear': () => setPeriod(null),
+  preset: (id) => setPeriod(C.periodPresets(C.today()).find((p) => p.id === id)),
+  'pick-month': (k) => { S.month = k; S.day = 0; setPeriod(null); },
+  more: () => { S.limit += 300; render(); },
   dash: (id) => { S.dash = id; render(); },
   range: (n) => { S.range = Number(n); render(); },
   day: (n) => { S.day = Number(n); render(); },
   'cat-detail': categoryDetail,
   organize,
-find: (name) => { if (dlg.open) dlg.close(); S.tab = 'lancamentos'; S.search = name; S.account = ''; render(); scrollTo(0, 0); },
+find: (name) => { if (dlg.open) dlg.close(); S.period = S.tab === 'resumo' && S.dash === 'cartoes' ? C.periodPresets(C.today()).at(-1) : null; S.limit = 300; S.tab = 'lancamentos'; S.search = name; S.account = ''; render(); scrollTo(0, 0); },
   'new-tx': () => txSheet(),
   'edit-tx': (id) => txSheet(byId(S.tx, id)),
   'new-account': () => accountSheet(),
