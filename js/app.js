@@ -2,11 +2,12 @@ import * as C from './core.js';
 import * as db from './db.js';
 import * as I from './importers.js';
 import { chart } from './charts.js';
+import { glide, roll, ring, pickSlice, slider, bindSlider } from './ui.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 const dlg = $('#sheet');
-const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, limit: 300 };
+const S = { accounts: [], categories: [], tx: [], meta: [], tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, limit: 300, pass: '', slice: null };
 
 const byId = (list, id) => list.find((x) => x.id === id);
 const account = (id) => byId(S.accounts, id);
@@ -43,13 +44,26 @@ async function reload() {
 
 let toastTimer;
 const toastEl = $('#toast');
-function toast(msg) {
+/** undo: função que reverte a ação; mostra o botão Desfazer por mais tempo. */
+function toast(msg, undo) {
   // Com uma janela aberta, o aviso precisa estar dentro dela para não ficar escondido atrás.
   (dlg.open ? dlg : document.body).append(toastEl);
-  toastEl.textContent = msg;
+  const text = document.createElement('span');
+  text.textContent = msg;
+  toastEl.replaceChildren(text);
+  const hide = () => toastEl.classList.remove('on');
+  if (undo) {
+    const b = document.createElement('button');
+    b.textContent = 'Desfazer';
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await undo(); await reload(); toast('Exclusão desfeita'); } catch (x) { console.error(x); toast('Não foi possível desfazer.'); }
+    };
+    toastEl.append(b);
+  }
   toastEl.classList.add('on');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('on'), 3500);
+  toastTimer = setTimeout(hide, undo ? 7000 : 3500);
 }
 
 // ---------- telas ----------
@@ -62,6 +76,8 @@ function render() {
     ${S.tab === 'contas' || (S.tab === 'resumo' && S.dash === 'cartoes') ? '' : periodBar()}`;
   $('#view').innerHTML = VIEWS[S.tab]();
   for (const b of document.querySelectorAll('#tabs [data-id]')) b.toggleAttribute('aria-current', b.dataset.id === S.tab);
+  for (const box of document.querySelectorAll('#view .seg, #tabs')) glide(box);
+  if ($('.ring')) showSlice(S.slice);
   scrollTo(0, y);
 }
 
@@ -121,7 +137,7 @@ const VIEWS = {
   resumo() {
     if (!S.accounts.length) return notices() + start();
     const tabs = [['mes', 'Mês'], ['tendencias', 'Tendências'], ['cartoes', 'Cartões']];
-    return `${notices()}<div class="seg dash" role="group" aria-label="Visão">${tabs.map(([id, l]) => `<button data-act="dash" data-id="${id}" aria-pressed="${id === S.dash}">${l}</button>`).join('')}</div>${DASH[S.dash]()}`;
+    return `${notices()}<div class="seg dash" data-glide="dash" role="group" aria-label="Visão">${tabs.map(([id, l]) => `<button data-act="dash" data-id="${id}" aria-pressed="${id === S.dash}">${l}</button>`).join('')}</div>${DASH[S.dash]()}`;
   },
 
   lancamentos() {
@@ -161,15 +177,20 @@ const VIEWS = {
 
   contas() {
     const t = C.today();
-    return S.accounts.map((a) => {
-      if (a.type !== 'cartao') return `<section class="card"><div class="bar"><h2>${esc(a.name)}</h2><button class="link" data-act="edit-account" data-id="${esc(a.id)}">Editar</button></div><span class="muted">${a.type === 'conta' ? 'Saldo hoje' : 'Investido, pelo valor aplicado'}</span><div class="hero num">${big(C.balance(a, S.tx, t))}</div></section>`;
+    if (!S.accounts.length) return start();
+    const open = account(S.pass)?.id ?? S.accounts[0].id;
+    const info = (a) => {
+      if (a.type !== 'cartao') return { value: C.balance(a, S.tx, t), label: a.type === 'conta' ? 'Saldo hoje' : 'Investido, pelo valor aplicado', extra: '', more: '' };
       const key = C.invoiceKey(t, a.closeDay, a.dueDay);
-      const total = -C.invoiceItems(S.tx, a, key).reduce((s, x) => s + C.signed(x), 0);
-      return `<section class="card"><div class="bar"><h2>${esc(a.name)}</h2><button class="link" data-act="edit-account" data-id="${esc(a.id)}">Editar</button></div>
-        <span class="muted">Fatura atual, vence em ${shortDate(C.invoiceDue(key, a.dueDay))}</span><div class="hero num">${big(total)}</div>
-        <p class="muted">Total em aberto, com parcelas futuras: <span class="num">${C.money(-C.balance(a, S.tx))}</span></p>
-        <button class="link" data-act="invoice" data-id="${esc(a.id)}" data-key="${key}">Ver faturas</button></section>`;
-    }).join('') + '<button class="primary" data-act="new-account">Nova conta ou cartão</button>';
+      return { value: -C.invoiceItems(S.tx, a, key).reduce((s, x) => s + C.signed(x), 0), label: `Fatura atual, vence em ${shortDate(C.invoiceDue(key, a.dueDay))}`,
+        extra: `<p>Total em aberto, com parcelas lançadas: <span class="num">${C.money(-C.balance(a, S.tx))}</span></p>`,
+        more: `<button data-act="invoice" data-id="${esc(a.id)}" data-key="${key}">Ver faturas</button>` };
+    };
+    return `<div class="wallet">${S.accounts.map((a) => {
+      const x = info(a), on = a.id === open;
+      return `<section class="pass ${a.type}"><button class="strip" data-act="pass" data-id="${esc(a.id)}" aria-expanded="${on}"><span><small>${{ conta: 'Conta', cartao: 'Cartão', investimento: 'Investimento' }[a.type]}</small>${esc(a.name)}</span><b class="num">${C.money(x.value)}</b></button>
+        <div class="fold" ${on ? '' : 'inert'}><div><div class="inside"><span class="soft">${x.label}</span><div class="hero num">${big(x.value)}</div>${x.extra}<div class="acts">${x.more}<button data-act="statement" data-id="${esc(a.id)}">Lançamentos</button><button data-act="edit-account" data-id="${esc(a.id)}">Editar</button></div></div></div></div></section>`;
+    }).join('')}</div><button class="primary" data-act="new-account">Nova conta ou cartão</button>`;
   },
 };
 
@@ -192,7 +213,7 @@ const DASH = {
     return `<section class="card feature"><span class="muted">Saldo em contas hoje</span><div class="hero num ${total < 0 ? 'bad' : ''}">${big(total)}</div>
         <div class="tiles">${[['Receitas', m.receitas], ['Despesas', m.despesas], ['Resultado', m.resultado]].map(([n, v]) => `<div><span class="muted">${n}</span><b class="num ${v < 0 ? 'bad' : ''}">${C.money(v)}</b></div>`).join('')}</div></section>
       ${pace()}
-      <section class="card"><h2>Despesas por categoria</h2>${cats.map(([id, v]) => `<button class="cat" data-act="cat-detail" data-id="${esc(id)}"><span><span>${esc(category(id)?.name ?? 'Sem categoria')}</span><span class="num">${C.money(v)} <span class="muted">${Math.round(v / m.despesas * 100)}%</span></span></span><span class="meter"><i style="width:${v / max * 100}%"></i></span></button>`).join('') || '<p class="muted">Nenhuma despesa neste mês.</p>'}
+      <section class="card"><h2>Despesas por categoria</h2>${ringCard(cats)}${cats.map(([id, v]) => `<button class="cat" data-act="cat-detail" data-id="${esc(id)}"><span><span><i class="spot ${color(id)}"></i>${esc(category(id)?.name ?? 'Sem categoria')}</span><span class="num">${C.money(v)} <span class="muted">${Math.round(v / m.despesas * 100)}%</span></span></span><span class="meter"><i class="${color(id)}" style="width:${v / max * 100}%"></i></span></button>`).join('') || '<p class="muted">Nenhuma despesa neste mês.</p>'}
         ${loose().length ? '<button class="link" data-act="organize">Organizar os sem categoria</button>' : ''}</section>
       ${calendar()}
       ${top.length ? `<section class="card"><h2>Onde mais gastei</h2>${merchants(top)}</section>` : ''}`;
@@ -202,7 +223,7 @@ const DASH = {
     const keys = lastMonths(S.range), t = C.today();
     const data = keys.map((k) => ({ k, ...C.monthSummary(S.tx, k, S.categories) }));
     const active = data.filter((d) => d.receitas || d.despesas);
-    const head = `<div class="seg range" role="group" aria-label="Período">${[6, 12].map((n) => `<button data-act="range" data-id="${n}" aria-pressed="${n === S.range}">${n} meses</button>`).join('')}</div>`;
+    const head = `<div class="seg range" data-glide="range" role="group" aria-label="Período">${[6, 12].map((n) => `<button data-act="range" data-id="${n}" aria-pressed="${n === S.range}">${n} meses</button>`).join('')}</div>`;
     if (!active.length) return `${head}<div class="card muted">Nenhum movimento neste período.</div>`;
     const sum = (f) => active.reduce((s, d) => s + d[f], 0);
     const rate = sum('receitas') > 0 ? Math.round(sum('resultado') / sum('receitas') * 100) : null;
@@ -243,6 +264,42 @@ const DASH = {
       ${pending.length ? `<section class="card"><h2>Parcelas em andamento</h2>${pending.map((p) => { const left = months(p); return `<button class="row" data-act="find" data-id="${esc(p.name)}"><span>${esc(p.name)}<small>${left === 1 ? 'Falta 1 parcela' : `Faltam ${left} parcelas`} de ${C.money(p.amount)} · até ${monthName(p.end, { month: 'short', year: 'numeric' })}</small><span class="meter"><i style="width:${(p.of - left) / p.of * 100}%"></i></span></span><span class="num">${C.money(p.amount * left)}</span></button>`; }).join('')}</section>` : ''}`;
   },
 };
+
+/**
+ * Cor de cada categoria: as 7 de maior gasto em todo o histórico têm cor própria e as demais ficam em
+ * cinza. Assim a cor é a mesma em qualquer mês.
+ */
+let palette = { tx: null, map: new Map() };
+function color(id) {
+  if (palette.tx !== S.tx) {
+    const all = [...C.monthSummary(S.tx, '', S.categories).byCategory].filter(([k, v]) => k && v > 0).sort((a, b) => b[1] - a[1]);
+    palette = { tx: S.tx, map: new Map(all.slice(0, 7).map(([k], i) => [k, `s${i + 1}`])) };
+  }
+  return palette.map.get(id) ?? 's0';
+}
+
+let slices = [];
+function ringCard(cats) {
+  if (!cats.length) return '';
+  const own = cats.filter(([id]) => color(id) !== 's0').sort((a, b) => color(a[0]).localeCompare(color(b[0])));
+  const rest = cats.filter(([id]) => color(id) === 's0'), total = cats.reduce((s, [, v]) => s + v, 0);
+  slices = own.map(([id, value]) => ({ id, value, color: color(id), name: category(id)?.name ?? 'Sem categoria' }));
+  if (rest.length) slices.push({ id: rest.length === 1 ? rest[0][0] : '*', value: rest.reduce((s, [, v]) => s + v, 0), color: 's0', name: rest.length === 1 ? category(rest[0][0])?.name ?? 'Sem categoria' : `Outras ${rest.length}` });
+  slices.total = total;
+  return `<div class="ringbox">${ring(slices.map((x) => ({ id: esc(x.id), color: x.color, value: x.value, label: esc(`${x.name}: ${C.money(x.value)}`) })))}
+    <div class="center" aria-live="polite"><span class="muted"></span><b class="num"></b><button class="link" data-act="slice-detail"></button></div></div>`;
+}
+
+function showSlice(id) {
+  const x = slices.find((s) => s.id === id), box = $('.ringbox');
+  S.slice = x ? id : null;
+  pickSlice($('.ring', box), S.slice);
+  $('.center span', box).textContent = x ? x.name : 'Total';
+  roll($('.center b', box), C.money(x ? x.value : slices.total));
+  const b = $('.center button', box);
+  b.textContent = x ? `${Math.round(x.value / slices.total * 100)}%${x.id === '*' ? '' : ' · detalhes'}` : 'Toque em uma cor';
+  b.disabled = !x || x.id === '*';
+}
 
 /** Gasto acumulado dia a dia contra o mês anterior. */
 function pace() {
@@ -345,6 +402,7 @@ function sheet(title, body, submit, label = 'Salvar') {
   };
   if (!dlg.open) dlg.showModal();
   dlg.scrollTop = 0;
+  dlg.querySelectorAll('.seg').forEach((box) => glide(box, true));
 }
 dlg.addEventListener('close', () => { const f = onClose; onClose = null; f?.(); });
 // Tocar fora fecha, desde que nada tenha sido preenchido.
@@ -355,13 +413,13 @@ vv?.addEventListener('resize', () => {
   const kb = Math.max(0, innerHeight - vv.height);
   dlg.style.setProperty('--kb', `${kb > 100 ? kb : 0}px`);
 });
-const done = async (msg) => { dlg.close(); await reload(); toast(msg); };
+const done = async (msg, undo) => { dlg.close(); await reload(); toast(msg, undo); };
 const need = (ok, msg) => { if (!ok) throw new Error(msg); };
 
 const field = (label, input) => `<label class="f">${label}${input}</label>`;
 const moneyField = (label, name, v, big = '') => field(label, `<input name="${name}" class="${big}" inputmode="numeric" autocomplete="off" data-money value="${v ? C.money(Math.abs(v)) : ''}" placeholder="R$ 0,00">`);
 const readMoney = (s) => Number(String(s).replace(/\D/g, '') || 0);
-const seg = (name, opts, sel) => `<div class="seg">${opts.map(([v, l]) => `<label><input type="radio" name="${name}" value="${v}" ${v === sel ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
+const seg = (name, opts, sel) => `<div class="seg" data-glide="form">${opts.map(([v, l]) => `<label><input type="radio" name="${name}" value="${v}" ${v === sel ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`;
 
 function txSheet(t) {
   if (!S.accounts.length) return accountSheet();
@@ -634,15 +692,15 @@ function wipe() {
     <p>Serão apagados deste aparelho ${S.tx.length} ${S.tx.length === 1 ? 'lançamento' : 'lançamentos'}, ${S.accounts.length} ${S.accounts.length === 1 ? 'conta' : 'contas'}, os limites e as categorias que você criou. O app volta a ficar como recém-instalado.</p>
     <p class="muted">Não dá para desfazer. Os extratos, faturas e backups salvos no app Arquivos não são apagados.</p>
     <button type="button" class="link" data-act="backup">Fazer backup antes</button>`,
-  async () => {
-    if (!confirm('Apagar todos os dados do app? Não dá para desfazer.')) return;
+  null);
+  $('.foot', dlg).insertAdjacentHTML('beforeend', slider('Deslize para apagar tudo'));
+  bindSlider($('.slide', dlg), () => confirm('Apagar todos os dados do app? Não dá para desfazer.'), async () => {
     await db.reset(defaultCategories());
     imp = null;
-    Object.assign(S, { tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null });
+    Object.assign(S, { tab: 'resumo', month: C.today().slice(0, 7), search: '', account: '', dash: 'mes', range: 6, day: 0, period: null, pass: '', slice: null });
     await done('Todos os dados foram apagados');
     scrollTo(0, 0);
-  }, 'Apagar tudo');
-  $('.foot .primary', dlg).classList.add('destroy');
+  });
 }
 
 // ---------- eventos ----------
@@ -658,6 +716,18 @@ const ACTIONS = {
   more: () => { S.limit += 300; render(); },
   dash: (id) => { S.dash = id; render(); },
   range: (n) => { S.range = Number(n); render(); },
+  slice: (id) => showSlice(S.slice === id ? null : id),
+  'slice-detail': () => categoryDetail(S.slice),
+  pass: (id) => {
+    const same = $(`.strip[data-id="${CSS.escape(id)}"]`).getAttribute('aria-expanded') === 'true';
+    if (same) return;
+    S.pass = id;
+    for (const b of document.querySelectorAll('.strip')) {
+      b.setAttribute('aria-expanded', b.dataset.id === id);
+      b.nextElementSibling.inert = b.dataset.id !== id;
+    }
+  },
+  statement: (id) => { S.tab = 'lancamentos'; S.account = id; S.search = ''; render(); scrollTo(0, 0); },
   day: (n) => { S.day = Number(n); render(); },
   'cat-detail': categoryDetail,
   organize,
@@ -673,11 +743,16 @@ find: (name) => { if (dlg.open) dlg.close(); S.period = S.tab === 'resumo' && S.
   settings,
   wipe,
   backup,
-  'del-tx': async (id) => { if (confirm('Excluir este lançamento?')) { await db.remove('tx', id); await done('Lançamento excluído'); } },
+  'del-tx': async (id) => {
+    const t = byId(S.tx, id);
+    await db.remove('tx', id);
+    await done('Lançamento excluído', () => db.put('tx', t));
+  },
   'del-group': async (id) => {
     const t = byId(S.tx, id);
     const list = S.tx.filter((x) => x.groupId === t.groupId && x.date >= t.date);
-    if (confirm(`Excluir ${list.length} lançamentos da série?`)) { await db.remove('tx', ...list.map((x) => x.id)); await done('Lançamentos excluídos'); }
+    await db.remove('tx', ...list.map((x) => x.id));
+    await done(`${list.length} ${list.length === 1 ? 'lançamento excluído' : 'lançamentos excluídos'}`, () => db.put('tx', ...list));
   },
   'del-account': async (id) => {
     need(!S.tx.some((t) => t.accountId === id || t.toAccountId === id), 'Esta conta tem lançamentos. Exclua-os antes.');
@@ -703,6 +778,13 @@ document.addEventListener('click', async (e) => {
   }
 });
 
+// Fatias do anel são SVG: Enter e espaço precisam ser tratados.
+document.addEventListener('keydown', (e) => {
+  if (!e.target.matches?.('.hit') || !['Enter', ' '].includes(e.key)) return;
+  e.preventDefault();
+  ACTIONS.slice(e.target.dataset.id);
+});
+
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (dlg.contains(el)) dlg.dataset.dirty = '1';
@@ -720,6 +802,8 @@ document.addEventListener('input', (e) => {
 
 document.addEventListener('change', (e) => {
   const el = e.target, row = imp?.items?.[el.dataset.i];
+  const seg = el.closest('dialog .seg');
+  if (seg) glide(seg);
   switch (el.dataset.in) {
     case 'account': S.account = el.value; render(); break;
     case 'on': row.on = el.checked; el.closest('.imp').classList.toggle('off', !row.on); break;
